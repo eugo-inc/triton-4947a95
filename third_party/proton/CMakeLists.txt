@@ -27,11 +27,17 @@ function(add_proton_library name)
 
   target_link_libraries(${name} PRIVATE Python3::Module pybind11::headers)
 
-  # Use system to skip warnings caused by legacy clang compilers
-  target_include_directories(${name}
-    SYSTEM PRIVATE
-      "${ROCTRACER_INCLUDE_DIR}"
-  )
+  # @EUGO_CHANGE: @begin - no AMD support: proton is CUDA-only. The only SYSTEM include here was the
+  # ROCtracer (AMD) header dir; the ROCtracer source is disabled (see the Driver/Profiler files), so
+  # nothing consumes it. Kept commented (not deleted) so an upstream edit surfaces a conflict next
+  # sync. ROCTRACER_INCLUDE_DIR stays satisfied by the -DROCTRACER_INCLUDE_DIR=/tmp dummy in
+  # .eugo/eugo_pip3_install.sh + the FATAL_ERROR guard above. See .eugo/upstream_sync_plan.md §2.4.
+  # # Use system to skip warnings caused by legacy clang compilers
+  # target_include_directories(${name}
+  #   SYSTEM PRIVATE
+  #     "${ROCTRACER_INCLUDE_DIR}"
+  # )
+  # @EUGO_CHANGE: @end
 
   target_include_directories(${name}
     PRIVATE
@@ -41,8 +47,13 @@ function(add_proton_library name)
       "${PROTON_SRC_DIR}/include"
   )
 
-  # If HIP is AMD-based
-  target_compile_definitions(${name} PRIVATE __HIP_PLATFORM_AMD__)
+  # @EUGO_CHANGE: @begin - no AMD support: proton is CUDA-only; do not define the HIP/AMD platform
+  # macro. CLAUDE.md's "CUDA-only invariant" check requires __HIP_PLATFORM_AMD__ commented/absent;
+  # protomolecule triton __info.md §3.10. (Lost when upstream restructured proton into
+  # add_proton_library(); re-applied. See .eugo/upstream_sync_plan.md §2.4.)
+  # # If HIP is AMD-based
+  # target_compile_definitions(${name} PRIVATE __HIP_PLATFORM_AMD__)
+  # @EUGO_CHANGE: @end
 
   # Append this library name to the GLOBAL property "PROTON_LIBS"
   set_property(GLOBAL APPEND PROPERTY PROTON_LIBS ${name})

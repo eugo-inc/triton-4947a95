@@ -1,0 +1,31 @@
+# @EUGO_CHANGE
+# .eugo/eugo_change_snapshot.txt — frozen per-file @EUGO_CHANGE counts, checked by
+# .eugo/sync_audit.sh. Regenerate with: bash .eugo/sync_audit.sh snapshot
+# Wholly-Eugo-owned paths (CLAUDE.md, .claude/, .eugo/, eugo_wrapper.cmake) are excluded:
+# they never exist upstream and cannot drift during a merge.
+# Format: <path>\t<count>
+bin/__eugo_version_for_posterity_most_recent_triton_RegisterTritonDialects.h	26
+bin/__eugo_version_for_posterity_older_triton_RegisterTritonDialects.h	26
+CMakeLists.txt	26
+lib/Conversion/TritonGPUToLLVM/CMakeLists.txt	1
+lib/Target/LLVMIR/CMakeLists.txt	1
+pyproject.toml	9
+test/CMakeLists.txt	2
+test/lib/CMakeLists.txt	2
+third_party/amd/CMakeLists.txt	2
+third_party/amd/include/CMakeLists.txt	2
+third_party/amd/include/Dialect/CMakeLists.txt	1
+third_party/amd/include/Dialect/TritonAMDGPU/CMakeLists.txt	1
+third_party/amd/include/Dialect/TritonAMDGPU/IR/CMakeLists.txt	2
+third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h	2
+third_party/amd/include/TritonAMDGPUToLLVM/CMakeLists.txt	1
+third_party/amd/include/TritonAMDGPUToLLVM/Passes.h	2
+third_party/amd/include/TritonAMDGPUTransforms/CMakeLists.txt	1
+third_party/amd/include/TritonAMDGPUTransforms/Passes.h	2
+third_party/proton/CMakeLists.txt	4
+third_party/proton/csrc/lib/Driver/Device.cpp	3
+third_party/proton/csrc/lib/Driver/GPU/HipApi.cpp	2
+third_party/proton/csrc/lib/Driver/GPU/HsaApi.cpp	2
+third_party/proton/csrc/lib/Driver/GPU/RoctracerApi.cpp	2
+third_party/proton/csrc/lib/Profiler/RocTracer/RoctracerProfiler.cpp	2
+third_party/proton/csrc/lib/Session/Session.cpp	2

@@ -8,6 +8,14 @@ This document exists so that anyone (human or Claude) merging from upstream know
 2. The exact dev workflow for a merge (we **merge**, never **rebase**).
 3. What to expect during conflict resolution.
 
+> **Skills & tooling.** Operator-facing, trigger-activated guides live under
+> [.claude/skills/](.claude/skills/): `eugo-upstream-merge` (+ `eugo-upstream-merge-reference`),
+> `eugo-build-and-test`, `eugo-cmake-review`, `eugo-llvm-bump`. The durable per-file conflict catalog
+> is [.eugo/upstream_sync_plan.md](.eugo/upstream_sync_plan.md); the automated read-only gate is
+> [.eugo/sync_audit.sh](.eugo/sync_audit.sh) (checked against
+> [.eugo/eugo_change_snapshot.txt](.eugo/eugo_change_snapshot.txt)). This `CLAUDE.md` remains the
+> high-level convention; the skills go deeper and are cited from it.
+
 ---
 
 ## 1. The `@EUGO_CHANGE` convention
@@ -126,9 +134,11 @@ git status   # must be clean — no untracked files, no staged changes
 git fetch upstream
 
 # 3. Create a dedicated merge branch off our main.
-#    Name it after the upstream tip you're merging in for traceability.
+#    Convention: <initials>/feat/<MM-DD-YY>-merge-upstream — matches the .claude/skills suite and
+#    actual practice (e.g. bwl1289/feat/05-04-26-merge-upstream, the branch behind PR #1).
+#    UPSTREAM_SHA is still captured for the PR title in step 7.
 UPSTREAM_SHA=$(git rev-parse --short upstream/main)
-git checkout -b "merge-upstream-${UPSTREAM_SHA}"
+git checkout -b "<initials>/feat/$(date +%m-%d-%y)-merge-upstream"   # fill in <initials>, e.g. bwl1289
 
 # 4. Perform the merge. DO NOT use --rebase. DO NOT use --squash.
 #    The default --no-ff merge commit is what we want.
@@ -185,12 +195,12 @@ git grep -n "MLIRAMDGPUDialect\|LLVMAMDGPUCodeGen\|__HIP_PLATFORM_AMD__"
 # but the CMake configure step should at least not fail outright.
 ```
 
-Inspect [eugo_wrapper.cmake](eugo_wrapper.cmake) — it survives a merge cleanly because upstream doesn't touch it, but verify it's still `include()`-d from [CMakeLists.txt](CMakeLists.txt) at the `# === @begin: Eugo wrapper @EUGO_CHANGE ===` block.
+Inspect [eugo_wrapper.cmake](eugo_wrapper.cmake) — it survives a merge cleanly because upstream doesn't touch it, but verify it's still `include()`-d from [CMakeLists.txt](CMakeLists.txt) at the canonical `# @EUGO_CHANGE: @begin Eugo wheel-shaping wrapper` block (the last `include()` in the file).
 
 ### 7. Push and open a PR
 
 ```bash
-git push -u origin "merge-upstream-${UPSTREAM_SHA}"
+git push -u origin "$(git branch --show-current)"
 gh pr create --base main --title "merge: upstream@${UPSTREAM_SHA}" --body "..."
 ```
 
@@ -206,7 +216,7 @@ PR description should call out:
 
 ## 4. Things that will trip you up
 
-- **`pyproject.toml` version pin.** [pyproject.toml](pyproject.toml) carries a `# @TODO+: Keep in sync with upstream version` note next to `version = "3.2.0"`. Bump it when upstream bumps theirs — this has bitten us before (see [d91e4667](#) "fix: wrong version of upstream in pyproject.toml").
+- **`pyproject.toml` version (now dynamic).** [pyproject.toml](pyproject.toml) no longer hard-codes the version — it derives it dynamically from upstream's `setup.py` via scikit-build-core: `[tool.scikit-build.metadata.version]` runs the regex `^TRITON_VERSION = "(?P<value>[0-9.]+)"` against `setup.py` and captures the bare `X.Y.Z` (dropping the `+ get_triton_version_suffix()` tail). So there is **no** manual bump on a merge — but keep `setup.py` present (the regex reads it) and confirm the regex still matches after a merge (`.eugo/sync_audit.sh` checks this). Getting the version wrong has bitten us before (see [d91e4667](#) "fix: wrong version of upstream in pyproject.toml"); the dynamic provider is the fix. Details: [.eugo/upstream_sync_plan.md](.eugo/upstream_sync_plan.md) §2.7.
 - **Files under `bin/__eugo_version_for_posterity_*`** look unfamiliar but are deliberate. Don't delete them during a merge unless you know why.
 - **`third_party/amd/` and `third_party/proton/` AMD bits.** Upstream actively develops these. Most merges will land changes here that need to be neutered with fresh `@EUGO_CHANGE` comments rather than accepted as-is.
 - **`.gitignore` churn from upstream.** Upstream has historically reorganized ignores in ways that lose files we depend on. The `install(DIRECTORY ...)` calls in [eugo_wrapper.cmake](eugo_wrapper.cmake) defend against this — keep them in sync if upstream's package layout shifts.
