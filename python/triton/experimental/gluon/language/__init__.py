@@ -1,4 +1,5 @@
 from ._core import (
+    aggregate_replace,
     base_value,
     base_type,
     block_type,
@@ -44,6 +45,7 @@ from ._core import (
     atomic_max,
     atomic_min,
     atomic_or,
+    atomic_poll,
     atomic_xchg,
     atomic_xor,
     bank_conflicts,
@@ -85,6 +87,7 @@ from ._core import (
     barrier,
     to_linear_layout,
     to_tensor,
+    expect_zero,
     warp_specialize,
     where,
 )

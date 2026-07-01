@@ -2,13 +2,15 @@
 [build-system]
 requires = [
     "scikit_build_core",
-    "pybind11"
+    # @EUGO_CHANGE: upstream moved pybind11 -> nanobind (python/src/main.cc; CMake nanobind_build_library)
+    # and pins nanobind==2.10.2. We keep our scikit_build_core backend but adopt the nanobind dependency.
+    "nanobind==2.10.2"
 ]
 build-backend = "scikit_build_core.build"
 
-# requires = ["setuptools>=40.8.0", "cmake>=3.20,<4.0", "ninja>=1.11.1", "pybind11>=2.13.1"]
+# Upstream's setuptools form (we route through scikit_build_core instead):
+# requires = ["setuptools>=40.8.0", "cmake>=3.20,<4.0", "ninja>=1.11.1", "nanobind==2.10.2"]
 # build-backend = "setuptools.build_meta"
-
 
 [tool.mypy]
 mypy_path = "$MYPY_CONFIG_FILE_DIR/python"
@@ -43,8 +45,8 @@ install.strip = false
 
 # @EUGO_CHANGE: @begin Dynamic version derived from upstream's setup.py.
 # Per `__info.md` bullet 2.2, our wheel tracks upstream's bare X.Y.Z version (no git commit SHA,
-# no TRITON_WHEEL_VERSION_SUFFIX). The line we match is `setup.py:567`:
-#   TRITON_VERSION = "3.7.0" + get_triton_version_suffix()
+# no TRITON_WHEEL_VERSION_SUFFIX). The line we match is `setup.py:562`:
+#   TRITON_VERSION = "3.8.0" + get_triton_version_suffix()
 # The capture group `(?P<value>[0-9.]+)` greedily grabs `3.7.0` and stops at the closing quote,
 # so the `+ get_triton_version_suffix()` tail is ignored. scikit-build-core applies re.MULTILINE,
 # so the `^` anchor matches the start of any line.

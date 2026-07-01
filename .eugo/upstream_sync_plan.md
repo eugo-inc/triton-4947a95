@@ -25,11 +25,12 @@
 ## §1. Strategy (stable across syncs)
 
 ### 1.1 Branch strategy
-- All sync work happens on a **dated branch off `main`**, never on `main` directly. Naming:
+- `eugo-main` is the fork's long-lived tracking branch (upstream is `triton-lang/triton:main`). All
+  sync work happens on a **dated branch off `eugo-main`**, never on `eugo-main` directly. Naming:
   `<initials>/feat/<MM-DD-YY>-merge-upstream` (e.g., `bwl1289/feat/05-04-26-merge-upstream`, the
   May-4 merge that produced PRs #1/#2).
 - The branch carries the merge commit, all conflict resolutions, and the snapshot refresh as one
-  reviewable PR. `main` is fast-forwarded only after review.
+  reviewable PR. `eugo-main` is fast-forwarded only after review.
 
 ### 1.2 Merge, never rebase
 - Use `git merge upstream/main`. **Never `git rebase`, never `--squash`.** The default `--no-ff`
@@ -109,9 +110,12 @@ been explicit these are non-negotiable (memory `feedback_build_flags`).
 merge can silently re-accept the upstream form with no conflict marker). Verify each of the four by
 hand every sync; `sync_audit.sh` asserts all four.
 
-Also here: `link_libraries(stdc++fs)` commented out (~L326, libstdc++-only, obsolete on modern GCC);
-`set(CMAKE_CXX_STANDARD 17)` (~L11, see `__info.md` bullet 5); `include(ExternalProject)` commented
-out (~L9). Lower stakes.
+Also here (near the top, ~L15-27): **`set(CMAKE_CXX_STANDARD 23)`** — Eugo builds **C++23**, a real
+divergence from upstream's `17` (upstream's line kept commented for next-merge visibility); plus
+`set(CMAKE_CXX_EXTENSIONS ON)` + `set(CMAKE_POSITION_INDEPENDENT_CODE ON)` replacing upstream's inline
+`-fPIC -std=gnu++17` (info.md bullet 5), the `-D__STDC_FORMAT_MACROS` strip (~L230), and
+`link_libraries(stdc++fs)` commented out (libstdc++-only, obsolete on modern GCC). `include(ExternalProject)`
+kept commented (upstream removed it — convergence).
 
 ### 2.2 AMD/ROCm/HIP disabling — `CMakeLists.txt` `TRITON_LIBRARIES` + `lib/**`
 In root `CMakeLists.txt`'s `TRITON_LIBRARIES` list, these are commented out with `@EUGO_CHANGE - no
@@ -146,11 +150,19 @@ Proton is CUDA-only for us; upstream actively develops it with HIP/ROCtracer bac
   — **entire files** commented out inside `@begin/@end`.
 - `csrc/lib/Driver/GPU/HsaApi.cpp` — the two `#include`s commented out.
 - `csrc/lib/Session/Session.cpp` — the Roctracer include + its return branch commented out.
-- `third_party/proton/CMakeLists.txt` — inside `add_proton_library(name)`, the ROCtracer SYSTEM
-  include block (`target_include_directories(${name} SYSTEM PRIVATE "${ROCTRACER_INCLUDE_DIR}")`) and
-  the `target_compile_definitions(${name} PRIVATE __HIP_PLATFORM_AMD__)` line are commented out. The
-  `if(NOT ROCTRACER_INCLUDE_DIR) FATAL_ERROR` guard stays, satisfied by the
-  `-DROCTRACER_INCLUDE_DIR=/tmp` dummy the install script passes. **Worked example of §category
+- `third_party/proton/CMakeLists.txt` — upstream renamed the AMD include guard `ROCTRACER_INCLUDE_DIR`
+  → `ROCM_INCLUDE_DIR`. Inside `add_proton_library(name)` the SYSTEM include block
+  (`${ROCPROFILER_SDK_INCLUDE_DIR}` + `${ROCM_INCLUDE_DIR}`) and `target_compile_definitions(${name}
+  PRIVATE __HIP_PLATFORM_AMD__)` are commented out, and the whole `if(NOT ROCM_INCLUDE_DIR) FATAL_ERROR`
+  guard is **commented out too** (it does NOT stay) — so `.eugo/eugo_pip3_install.sh` no longer passes any
+  `-DROCTRACER_INCLUDE_DIR` / `-DROCM_INCLUDE_DIR` dummy (dropped). Plus the broader proton neuter (all
+  commented-not-deleted, `@EUGO_CHANGE`-tagged): `csrc/lib/Backend/Backend.cpp` (AMD `#include`s + the
+  rocprofiler/roctracer/HIP profiler, device, and runtime registrations); the source-list CMakeLists
+  exclude the AMD `.cpp`s (`Driver/`: HipApi/HsaApi/Roctracer/Rocprof; `Profiler/`: Roctracer/RocprofSDK;
+  `Runtime/`: HipRuntime); `Session.cpp` (AMD includes commented; upstream's registry `makeProfiler`
+  taken); and `Dialect/` (`add_subdirectory(ProtonAMDGPUToLLVM)` at both sites + `ProtonAMDGPUToLLVM`
+  struck from the `TritonProton` plugin `LINK_LIBS`). `Device.cpp` + `RocTracer/RoctracerProfiler.cpp`
+  are upstream-verbatim (registry-based / build-excluded → no marker). **Worked example of §category
   "AMD re-introduction after restructure":** upstream refactored proton from a flat
   `include_directories(...)` / `target_compile_definitions(proton ...)` (the form `__info.md` §3.10
   describes) into the per-target `add_proton_library()` function; the AMD-neutering was *not* carried
@@ -255,15 +267,18 @@ the `EXCLUDE_RE` filter in `sync_audit.sh`) because they can't drift against ups
   /opt/llvm_toolchain/lib/cmake/mlir/MLIRTargets.cmake`. Owned by `eugo-llvm-bump` (`__info.md`, the
   "@HELP W/ SLAV - POSTPONE FOR LLVM REBUILD" section item 4). This is an LLVM-toolchain-side fix, applied where the toolchain is built
   (protomolecule `dependencies/native/llvm_toolchain/`), not in this repo.
-- **LLVM hash / triton↔LLVM lockstep (CRITICAL).** `cmake/llvm-hash.txt` pins the exact LLVM commit
-  triton is built against. **LLVM has no stable API/ABI across versions**, so triton must be built
+- **LLVM hash / triton↔LLVM lockstep (CRITICAL).** `cmake/llvm-info.json` (`.llvm_hash`) pins the exact
+  vanilla `llvm/llvm-project` from-source commit triton is built against — upstream replaced the old
+  `cmake/llvm-hash.txt` with this plus `cmake/llvm-build-info.json` (the patched `triton-lang/llvm-project`
+  prebuilt-binary source; `eugo-llvm-bump` has the full mechanism). **LLVM has no stable API/ABI across
+  versions**, so triton must be built
   against essentially that exact LLVM — too new OR too old breaks it (API → compile errors; ABI →
   links but crashes at runtime). The triton version and the protomolecule LLVM build therefore move in
-  **lockstep, never independently**: a merge that advances `cmake/llvm-hash.txt` REQUIRES rebuilding
+  **lockstep, never independently**: a merge that advances `cmake/llvm-info.json` REQUIRES rebuilding
   protomolecule's LLVM at the new hash (before/with the merge), AND — conversely — the LLVM you can
-  build is the **ceiling** on how new a triton you can take. **Diff `cmake/llvm-hash.txt` FIRST on
-  every merge** (`git diff HEAD upstream/main -- cmake/llvm-hash.txt`): the LLVM delta gates whether the
-  whole sync is buildable. Owned by `eugo-llvm-bump`.
+  build is the **ceiling** on how new a triton you can take. **Diff the LLVM manifests FIRST on
+  every merge** (`git diff HEAD upstream/main -- cmake/llvm-info.json cmake/llvm-build-info.json`): the
+  LLVM delta gates whether the whole sync is buildable. Owned by `eugo-llvm-bump`.
 - **Marker normalization.** Normalize any legacy `# === @begin: … @EUGO_CHANGE ===` form to the
   canonical `# @EUGO_CHANGE: @begin <reason>` … `# @EUGO_CHANGE: @end` whenever you touch it.
   `sync_audit.sh` warns on legacy forms.

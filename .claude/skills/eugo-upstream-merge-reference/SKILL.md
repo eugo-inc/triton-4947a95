@@ -87,4 +87,4 @@ extras. `libdevice.10.bc` is the one vendored NVIDIA file we intentionally ship.
 - `.eugo/upstream_sync_plan.md` — the single deep per-file catalog this skill navigates
 - `eugo-cmake-review` — BUILD-safety / CMake parity review after the merge
 - `eugo-build-and-test` — the post-merge build + smoke-test gate
-- `eugo-llvm-bump` — the `cmake/llvm-hash.txt` bump + toolchain rebuild
+- `eugo-llvm-bump` — the `cmake/llvm-info.json` bump + toolchain rebuild

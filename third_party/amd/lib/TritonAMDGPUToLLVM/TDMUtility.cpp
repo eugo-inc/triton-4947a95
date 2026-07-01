@@ -23,6 +23,23 @@ Value vecSet(TritonLLVMOpBuilder &b, Value vec, int idx, Value val) {
   return b.insert_element(vec, val, b.i32_val(idx));
 }
 
+// Add `byteOffset` to the 64-bit global address held in group0 dwords [2:3], in
+// place.  Viewing group0 as <2 x i64> and adding to lane 1 is a single i64 add
+// (the i32<->i64 bitcasts are free), saving the scalar-ALU a per-dword
+// decode/repack would cost in the loop.  Adding over the whole word (valid bit
+// included) is safe: the address always stays within the HW-addressable range,
+// so the add never disturbs the valid bit.
+void advanceGlobalAddr(RewriterBase &rewriter, TritonLLVMOpBuilder &b,
+                       Value &group0, Value byteOffset) {
+  auto v2i64 = VectorType::get({2}, i64_ty);
+  auto v4i32 = VectorType::get({4}, i32_ty);
+  Value g0AsI64 = b.bitcast(group0, v2i64);
+  Value addr = b.extract_element(g0AsI64, b.i32_val(1));
+  addr = b.add(addr, byteOffset);
+  g0AsI64 = b.insert_element(g0AsI64, addr, b.i32_val(1));
+  group0 = b.bitcast(g0AsI64, v4i32);
+}
+
 // Helper to decode a value spanning two 32-bit words
 Value decode48BitValue(RewriterBase &rewriter, TritonLLVMOpBuilder &b,
                        Value group, int startIdx) {
@@ -178,17 +195,6 @@ distributeTDMWarpsAlignToPartition(ArrayRef<int64_t> blockShape, int numWarps,
   return {distributeTDMWarps(blockShape, numWarps), 1};
 }
 
-SmallVector<Value> TDMDescriptor::getAllGroups() const {
-  SmallVector<Value> result;
-  result.push_back(group0);
-  result.push_back(group1);
-  if (group2.has_value())
-    result.push_back(group2.value());
-  if (group3.has_value())
-    result.push_back(group3.value());
-  return result;
-}
-
 SmallVector<Value> unpackTDMDescriptor(RewriterBase &rewriter, Location loc,
                                        Value descStruct) {
   auto scalars = unpackLLElements(loc, descStruct, rewriter);
@@ -223,113 +229,263 @@ SmallVector<Value> scalarizeTDMDescriptor(RewriterBase &rewriter, Location loc,
   return scalars;
 }
 
-// Decode a full TDM descriptor from all 4 group vectors for 3D-5D tensors
-// Returns (base, tensorShape[], tensorStride[], blockShape[])
-std::tuple<Value, SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
-decodeTDMDescriptorFull(RewriterBase &rewriter, Location loc, Value group0,
-                        Value group1, std::optional<Value> group2,
-                        std::optional<Value> group3, size_t numDims) {
+// Shrink a tensor_dim by a signed offset, clamping a backward/over-advance to
+// 0:  result = (off < 0) ? 0 : max(0, cur - off).  A negative offset yields a
+// zero extent.  Shared by fillTDMDescriptor /
+// prepareGatherScatterDescriptorBase (implicit per-tile bounds) and
+// updateTensorDescriptor's clamp_bounds so all paths derive the OOB extent
+// identically.
+//
+// Written in this specific shape (smax + sign select) to avoid suboptimal
+// codegen: LLVM InstCombine can otherwise fold the clamp into VALU-only
+// patterns, forcing extra v_readfirstlane_b32 copies back to SGPR.
+static Value clampTensorDimByOffset(TritonLLVMOpBuilder &b, Value cur,
+                                    Value off) {
+  Value zero = b.i32_val(0);
+  Value clamped = b.smax(b.sub(cur, off), zero);
+  return b.select(b.icmp_slt(off, zero), zero, clamped);
+}
+
+// Decode just the per-dim strides (i64; innermost == 1) from a TDM descriptor.
+// Split out of decodeTDMDescriptorFull so the add_offsets path can advance
+// global_addr without also decoding the base pointer and tensor shapes it would
+// discard.  `groups` is 2 (1D-2D) or 4 (3D-5D) entries.
+static SmallVector<Value> decodeTDMStrides(RewriterBase &rewriter, Location loc,
+                                           ArrayRef<Value> groups,
+                                           size_t numDims) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  SmallVector<Value> tensorStride(numDims);
+  // Combine a 32-bit low part and a 16-bit high part into a 48-bit i64.
+  auto combine48 = [&](Value lo32, Value hi16InDword) -> Value {
+    Value hi16 = b.and_(hi16InDword, b.i32_val(0xFFFF));
+    return b.or_(b.zext(i64_ty, lo32),
+                 b.shl(b.zext(i64_ty, hi16), b.i64_val(32)));
+  };
+  if (numDims >= 2) {
+    // tensor_dim0_stride: group1[5][0:32] | group1[6][0:16]
+    tensorStride[numDims - 2] =
+        combine48(vecGet(b, groups[1], 5), vecGet(b, groups[1], 6));
+  }
+  if (numDims >= 3) {
+    // tensor_dim1_stride: group1[6][16:32] | group1[7][0:32]
+    Value stride1Low = b.and_(b.lshr(vecGet(b, groups[1], 6), b.i32_val(16)),
+                              b.i32_val(0xFFFF));
+    Value stride1High = vecGet(b, groups[1], 7);
+    tensorStride[numDims - 3] =
+        b.or_(b.zext(i64_ty, stride1Low),
+              b.shl(b.zext(i64_ty, stride1High), b.i64_val(16)));
+  }
+  if (numDims >= 4) {
+    // tensor_dim2_stride: group2[2][0:32] | group2[3][0:16]
+    tensorStride[numDims - 4] =
+        combine48(vecGet(b, groups[2], 2), vecGet(b, groups[2], 3));
+  }
+  if (numDims == 5) {
+    // tensor_dim3_stride: group3[0][0:32] | group3[1][0:16]
+    tensorStride[numDims - 5] =
+        combine48(vecGet(b, groups[3], 0), vecGet(b, groups[3], 1));
+  }
+  // The innermost dimension always has stride 1.
+  tensorStride[numDims - 1] = b.i64_val(1);
+  return tensorStride;
+}
+
+void updateTensorDescriptor(RewriterBase &rewriter, Location loc,
+                            Type elementType, ArrayRef<int64_t> blockShape,
+                            MutableArrayRef<Value> groups,
+                            ArrayRef<Value> addOffsets,
+                            ArrayRef<Value> setBounds, Value pred,
+                            bool clampBounds) {
+  size_t numDims = blockShape.size();
+  assert(numDims >= 1 && numDims <= 5 && "TDM supports 1D to 5D tensors.");
+  assert((numDims <= 2 ? groups.size() == 2 : groups.size() == 4) &&
+         "groups must hold 2 (1D-2D) or 4 (3D-5D) vector entries");
+
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value v16 = b.i32_val(16);
+  Value &group0 = groups[0];
+  Value &group1 = groups[1];
+
+  // Write a 32-bit value split across two adjacent dwords of `group`:
+  //   value<15:0>  -> group[loDword]<31:16>
+  //   value<31:16> -> group[hiDword]<15:0>   (other halves preserved)
+  auto stampSplit = [&](Value &group, int loDword, int hiDword, Value value) {
+    Value loHi = b.shl(b.and_(value, b.i32_val(0xFFFF)), v16);
+    Value gLo =
+        b.or_(b.and_(vecGet(b, group, loDword), b.i32_val(0x0000FFFF)), loHi);
+    group = vecSet(b, group, loDword, gLo);
+    Value hiLo = b.and_(b.lshr(value, v16), b.i32_val(0xFFFF));
+    Value gHi =
+        b.or_(b.and_(vecGet(b, group, hiDword), b.i32_val(0xFFFF0000)), hiLo);
+    group = vecSet(b, group, hiDword, gHi);
+  };
+  auto decodeSplit = [&](Value &group, int loDword, int hiDword) -> Value {
+    Value lo =
+        b.and_(b.lshr(vecGet(b, group, loDword), v16), b.i32_val(0xFFFF));
+    Value hi = b.shl(b.and_(vecGet(b, group, hiDword), b.i32_val(0xFFFF)), v16);
+    return b.or_(lo, hi);
+  };
+
+  // tensor_dim for *descriptor* dim j (0 = innermost .. 4 = outermost):
+  //   j=0: group1[1]<31:16> | group1[2]<15:0>
+  //   j=1: group1[2]<31:16> | group1[3]<15:0>
+  //   j=2: group2[0] (full 32 bits)
+  //   j=3: group2[1] (full 32 bits)
+  //   j=4: group3[1]<31:16> | group3[2]<15:0>
+  auto stampTensorDim = [&](unsigned j, Value value) {
+    switch (j) {
+    case 0:
+      stampSplit(group1, 1, 2, value);
+      break;
+    case 1:
+      stampSplit(group1, 2, 3, value);
+      break;
+    case 2:
+      groups[2] = vecSet(b, groups[2], 0, value);
+      break;
+    case 3:
+      groups[2] = vecSet(b, groups[2], 1, value);
+      break;
+    case 4:
+      stampSplit(groups[3], 1, 2, value);
+      break;
+    default:
+      llvm_unreachable("TDM tensor_dim has at most 5 dimensions");
+    }
+  };
+  auto decodeTensorDim = [&](unsigned j) -> Value {
+    switch (j) {
+    case 0:
+      return decodeSplit(group1, 1, 2);
+    case 1:
+      return decodeSplit(group1, 2, 3);
+    case 2:
+      return vecGet(b, groups[2], 0);
+    case 3:
+      return vecGet(b, groups[2], 1);
+    case 4:
+      return decodeSplit(groups[3], 1, 2);
+    default:
+      llvm_unreachable("TDM tensor_dim has at most 5 dimensions");
+    }
+  };
+
+  // ---- add_offsets: bump global_addr by sum(offset[i]*stride[i])*elem ----
+  if (!addOffsets.empty()) {
+    auto elementBitWidth = elementType.getIntOrFloatBitWidth();
+    Value elemSize = b.i64_val(elementBitWidth / 8);
+
+    // Per-dim strides (i64; innermost == 1) come from the descriptor.  Offsets
+    // are sign-extended; accumulate in i64 so offset*stride doesn't overflow
+    // i32 for large tensors.
+    SmallVector<Value> tensorStride =
+        decodeTDMStrides(rewriter, loc, groups, numDims);
+    Value deltaElem = b.i64_val(0);
+    for (size_t i = 0; i < numDims; ++i)
+      deltaElem = b.add(deltaElem,
+                        b.mul(b.sext(i64_ty, addOffsets[i]), tensorStride[i]));
+    Value byteDelta = b.mul(deltaElem, elemSize);
+    advanceGlobalAddr(rewriter, b, group0, byteDelta);
+  }
+
+  // Map a Triton dim index i (0 = outermost) to the descriptor dim index
+  // (0 = innermost): descriptorDim = numDims - 1 - i.
+  auto descDim = [&](size_t i) { return numDims - 1 - i; };
+
+  // ---- set_bounds: absolute rewrite of tensor_dim, per dim ----
+  if (!setBounds.empty()) {
+    for (size_t i = 0; i < numDims; ++i)
+      stampTensorDim(descDim(i), setBounds[i]);
+  }
+
+  // ---- clamp_bounds: tensor_dim[i] = max(0, tensor_dim[i] - add_offsets[i])
+  // -- Used by the descriptor_load path: after add_offsets advances global_addr
+  // to the tile, the remaining valid extent along each dim is tensor_dim -
+  // offset.  Uses the same signed clamp as fillTDMDescriptor (a negative offset
+  // -> zero extent).  Mutually exclusive with set_bounds (verifier-enforced).
+  if (clampBounds) {
+    assert(!addOffsets.empty() && "clamp_bounds requires add_offsets");
+    for (size_t i = 0; i < numDims; ++i) {
+      Value cur = decodeTensorDim(descDim(i));
+      stampTensorDim(descDim(i), clampTensorDimByOffset(b, cur, addOffsets[i]));
+    }
+  }
+
+  // ---- pred: rewrite group0[0] ----
+  if (pred) {
+    // Note: this clobbers any mode bits stored in group0[0] (gather/scatter
+    // mode bit in bit 31, index-size bit in bit 30).  TODO: Gather/scatter
+    // mutation is not yet supported here; a future revision should preserve
+    // them.
+    group0 = vecSet(b, group0, 0, pred);
+  }
+  // NOTE: the TDM barrier (mbarrier) is an op-level operand on the
+  // async_tdm_copy ops, not a descriptor field — it is paired with the
+  // mbarrier_wait via SSA and (for multi-instruction transfers) only the last
+  // slice signals.  It is therefore intentionally NOT settable here.
+}
+
+// Decode a full TDM descriptor for 1D-5D tensors.  Returns (base,
+// tensorShape[], tensorStride[]).  `groups` is 2 (1D-2D) or 4 (3D-5D) entries.
+// Block shape is intentionally NOT decoded: every TDM lowering path rewrites
+// tile_dim* against its own warp distribution, so reading them back here
+// would only generate dead IR.
+std::tuple<Value, SmallVector<Value>, SmallVector<Value>>
+decodeTDMDescriptorFull(RewriterBase &rewriter, Location loc,
+                        ArrayRef<Value> groups, size_t numDims) {
   auto ctx = rewriter.getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   Type globalPtrTy = ptr_ty(ctx, 1);
 
   // Decode base address from group0
-  Value globalAddrLow = vecGet(b, group0, 2);
-  Value globalAddrHigh = b.and_(vecGet(b, group0, 3), b.i32_val(0x7FFFFFFF));
+  Value globalAddrLow = vecGet(b, groups[0], 2);
+  Value globalAddrHigh = b.and_(vecGet(b, groups[0], 3), b.i32_val(0x7FFFFFFF));
   globalAddrLow = b.zext(i64_ty, globalAddrLow);
   globalAddrHigh = b.shl(b.zext(i64_ty, globalAddrHigh), b.i64_val(32));
   Value globalAddr = b.or_(globalAddrLow, globalAddrHigh);
   Value srcPtr = b.inttoptr(globalPtrTy, globalAddr);
 
   SmallVector<Value> tensorShape(numDims);
-  SmallVector<Value> tensorStride(numDims);
-  SmallVector<Value> blockShape(numDims);
+  SmallVector<Value> tensorStride =
+      decodeTDMStrides(rewriter, loc, groups, numDims);
 
-  // Decode dimensions from the end (inner dimensions first)
-  tensorShape[numDims - 1] = decode48BitValue(rewriter, b, group1, 1);
-
-  if (numDims >= 2) {
-    tensorShape[numDims - 2] = decode48BitValue(rewriter, b, group1, 2);
-
-    // Strides are loaded in opposite order of shapes
-    // tensor_dim0_stride from group1[5]
-    tensorStride[numDims - 2] = vecGet(b, group1, 5);
-
-    // tensor_dim1_stride is encoded in group1[6] (48-bit value across group1[6]
-    // and group1[7])
-    if (numDims >= 3) {
-      Value stride1Low = b.and_(b.lshr(vecGet(b, group1, 6), b.i32_val(16)),
-                                b.i32_val(0xFFFF));
-      Value stride1High = b.and_(vecGet(b, group1, 7), b.i32_val(0xFFFF));
-      tensorStride[numDims - 3] =
-          b.or_(stride1Low, b.shl(stride1High, b.i32_val(16)));
-    }
-  }
-
-  // tensor_dim2_stride from group2[2]
-  if (numDims >= 4) {
-    tensorStride[numDims - 4] = vecGet(b, group2.value(), 2);
-  }
-
-  // tensor_dim3_stride from group3[0]
-  if (numDims == 5) {
-    tensorStride[numDims - 5] = vecGet(b, group3.value(), 0);
-  }
-
-  // The innermost dimension always has stride 1
-  tensorStride[numDims - 1] = b.i32_val(1);
-
-  // Block shapes from group1
-  blockShape[numDims - 1] =
-      b.and_(b.lshr(vecGet(b, group1, 3), b.i32_val(16)), b.i32_val(0xFFFF));
-  if (numDims >= 2) {
-    blockShape[numDims - 2] = b.and_(vecGet(b, group1, 4), b.i32_val(0xFFFF));
-  }
+  // Decode tensor_dim (shape) from the end (inner dimensions first).
+  tensorShape[numDims - 1] = decode48BitValue(rewriter, b, groups[1], 1);
+  if (numDims >= 2)
+    tensorShape[numDims - 2] = decode48BitValue(rewriter, b, groups[1], 2);
 
   // 3rd dimension from group2 if present
   if (numDims >= 3) {
-    tensorShape[numDims - 3] = vecGet(b, group2.value(), 0);
-    blockShape[numDims - 3] =
-        b.and_(b.lshr(vecGet(b, group1, 4), b.i32_val(16)), b.i32_val(0xFFFF));
+    tensorShape[numDims - 3] = vecGet(b, groups[2], 0);
   }
 
   // 4th dimension from group2/group3 if present
   if (numDims >= 4) {
-    tensorShape[numDims - 4] = vecGet(b, group2.value(), 1);
-    blockShape[numDims - 4] = b.and_(
-        b.lshr(vecGet(b, group2.value(), 3), b.i32_val(16)), b.i32_val(0xFFFF));
+    tensorShape[numDims - 4] = vecGet(b, groups[2], 1);
   }
 
   // 5th dimension from group3 if present
   if (numDims == 5) {
     // tensor_dim4 is encoded across group3[1] and group3[2]
-    Value tensorDim4Low = b.and_(
-        b.lshr(vecGet(b, group3.value(), 1), b.i32_val(16)), b.i32_val(0xFFFF));
-    Value tensorDim4High =
-        b.and_(vecGet(b, group3.value(), 2), b.i32_val(0xFFFF));
+    Value tensorDim4Low = b.and_(b.lshr(vecGet(b, groups[3], 1), b.i32_val(16)),
+                                 b.i32_val(0xFFFF));
+    Value tensorDim4High = b.and_(vecGet(b, groups[3], 2), b.i32_val(0xFFFF));
     tensorShape[0] = b.or_(tensorDim4Low, b.shl(tensorDim4High, b.i32_val(16)));
-
-    blockShape[0] = b.and_(b.lshr(vecGet(b, group3.value(), 2), b.i32_val(16)),
-                           b.i32_val(0xFFFF));
   }
 
-  return {srcPtr, tensorShape, tensorStride, blockShape};
+  return {srcPtr, tensorShape, tensorStride};
 }
 
-TDMDescriptor createTDMDescriptor(RewriterBase &rewriter, Location loc,
-                                  const LLVMTypeConverter *typeConverter,
-                                  Type elementType,
-                                  SmallVector<int64_t> blockShape, int numWarps,
-                                  unsigned padInterval, unsigned padAmount,
-                                  SmallVector<Value> tensorShape,
-                                  SmallVector<Value> tensorStride, Value srcPtr,
-                                  Attribute sharedEncoding) {
-  size_t numDims = tensorShape.size();
-  assert(numDims >= 1 && numDims <= 5 && tensorStride.size() == numDims &&
+SmallVector<Value> createTDMDescriptor(RewriterBase &rewriter, Location loc,
+                                       const LLVMTypeConverter *typeConverter,
+                                       Type elementType, size_t numDims,
+                                       unsigned padInterval, unsigned padAmount,
+                                       SmallVector<Value> tensorShape,
+                                       SmallVector<Value> tensorStride,
+                                       Value srcPtr) {
+  assert(numDims >= 1 && numDims <= 5 && tensorShape.size() == numDims &&
+         tensorStride.size() == numDims &&
          "TDM only supported for 1D-5D tensors.");
-  assert(blockShape.size() == tensorStride.size() &&
-         blockShape.size() == numDims &&
-         "Block/tensor/stride dim count must all be equal.");
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
   // Define common values for better readability
@@ -339,28 +495,22 @@ TDMDescriptor createTDMDescriptor(RewriterBase &rewriter, Location loc,
   auto elementBitWidth = elementType.getIntOrFloatBitWidth();
   auto elementSizeInBytes = elementBitWidth / 8;
 
-  // Cast strides from i64 to i32
+  // Strides come in as i64; the descriptor's stride slots are 48 bits wide.
+  // Separate the low-32 and high-16 bits of the stride.
+  SmallVector<Value> tensorStrideLo32(numDims);
+  SmallVector<Value> tensorStrideHi16(numDims);
   for (size_t i = 0; i < numDims; ++i) {
-    tensorStride[i] = b.trunc(i32_ty, tensorStride[i]);
+    Value s = tensorStride[i];
+    assert(s.getType() == i64_ty && "Expected TDM stride to be i64.");
+    tensorStrideLo32[i] = b.trunc(i32_ty, s);
+    tensorStrideHi16[i] =
+        b.and_(b.trunc(i32_ty, b.lshr(s, b.i64_val(32))), b.i32_val(0xFFFF));
   }
 
-  // Compute per-warp tile dimensions for the TDM descriptor.
-  // With partitioned layouts, the warp distribution is adjusted so each warp's
-  // chunk stays within a single partition piece.  When multi-instr is needed,
-  // the effective extent along partitionDim is the slice extent
-  // (warps * pieceSize), not the full block extent.
-  {
-    auto [warpsPerCTA, numInstr] = distributeTDMWarpsAlignToPartition(
-        blockShape, numWarps, sharedEncoding);
-    if (auto partitionedEnc =
-            dyn_cast<PartitionedSharedEncodingAttr>(sharedEncoding);
-        partitionedEnc && numInstr > 1)
-      blockShape[partitionedEnc.getPartitionDim()] /= numInstr;
-
-    for (size_t i = 0; i < numDims; ++i) {
-      blockShape[i] = llvm::divideCeil(blockShape[i], warpsPerCTA[i]);
-    }
-  }
+  // This base descriptor records only tensor metadata.  Per-op hardware fields
+  // (pred, LDS address, barrier, tile_dim*) are materialized by
+  // fillTDMDescriptor / prepareGatherScatterDescriptorBase, where the
+  // destination, predicate, and warp distribution are known.
 
   // group0 (128 bits / 4 dwords) effective bit encoding:
   // [1:0]:     pred (to be filled later)
@@ -373,6 +523,9 @@ TDMDescriptor createTDMDescriptor(RewriterBase &rewriter, Location loc,
   auto v4i32Ty = VectorType::get(4, i32_ty);
   auto v8i32Ty = VectorType::get(8, i32_ty);
   Value group0 = LLVM::ZeroOp::create(rewriter, loc, v4i32Ty);
+  // Default pred = 1 so a descriptor that is never given an explicit pred still
+  // loads/stores instead of silently no-op'ing (copies inherit group0[0]).
+  group0 = vecSet(b, group0, 0, b.i32_val(1));
   Value globalAddr = b.ptrtoint(i64_ty, srcPtr);
   group0 = vecSet(b, group0, 2, b.trunc(i32_ty, globalAddr));
   Value g0_3 = b.trunc(i32_ty, b.lshr(globalAddr, v32));
@@ -450,29 +603,29 @@ TDMDescriptor createTDMDescriptor(RewriterBase &rewriter, Location loc,
   }
   group1 = vecSet(b, group1, 2, g1_2);
 
-  // Block shapes
-  g1_3 = b.or_(g1_3, b.i32_val(blockShape[numDims - 1] << 16));
+  // tile_dim0/1/2 (group1[3]<31:16>, group1[4]) are intentionally left as
+  // zero here and filled in by fillTDMDescriptor / fillTDMDescriptorForGather
+  // Scatter, which know the per-op warp distribution.
   group1 = vecSet(b, group1, 3, g1_3);
-  if (numDims >= 2) {
-    Value g1_4 = b.i32_val(blockShape[numDims - 2] & 0xFFFF);
-    // tile_dim2 (upper 16 bits of group1[4])
-    if (numDims >= 3) {
-      g1_4 = b.or_(g1_4, b.i32_val(blockShape[numDims - 3] << 16));
-    }
-    group1 = vecSet(b, group1, 4, g1_4);
-  }
 
-  // Handle strides
+  // Handle strides (each slot is 48 bits: low-32 + high-16).
   if (numDims >= 2) {
-    group1 = vecSet(b, group1, 5, tensorStride[numDims - 2]);
+    group1 = vecSet(b, group1, 5, tensorStrideLo32[numDims - 2]);
+    Value g1_6 = tensorStrideHi16[numDims - 2];
     if (numDims >= 3) {
-      group1 = vecSet(b, group1, 6, b.shl(tensorStride[numDims - 3], v16));
-      group1 = vecSet(b, group1, 7, b.lshr(tensorStride[numDims - 3], v16));
+      g1_6 = b.or_(
+          g1_6,
+          b.shl(b.and_(tensorStrideLo32[numDims - 3], b.i32_val(0xFFFF)), v16));
+      Value stride1Hi32 =
+          b.or_(b.lshr(tensorStrideLo32[numDims - 3], v16),
+                b.shl(tensorStrideHi16[numDims - 3], b.i32_val(16)));
+      group1 = vecSet(b, group1, 7, stride1Hi32);
     }
+    group1 = vecSet(b, group1, 6, g1_6);
   }
 
   if (numDims <= 2) {
-    return TDMDescriptor{group0, group1, std::nullopt, std::nullopt};
+    return {group0, group1};
   }
 
   /* For 3D-5D tensors, fill group2 and group3
@@ -528,16 +681,13 @@ TDMDescriptor createTDMDescriptor(RewriterBase &rewriter, Location loc,
     // tensor_dim3 (4th dimension from the end)
     if (numDims >= 4) {
       group2 = vecSet(b, group2, 1, tensorShape[numDims - 4]);
-      // tensor_dim2_stride (48 bits: lower 32 bits in group2[2], upper 16 bits
-      // in group2[3])
-      group2 = vecSet(b, group2, 2, tensorStride[numDims - 4]);
+      // tensor_dim2_stride: group2[2][0:32] | group2[3][0:16] (48 bits)
+      group2 = vecSet(b, group2, 2, tensorStrideLo32[numDims - 4]);
+      group2 = vecSet(b, group2, 3, tensorStrideHi16[numDims - 4]);
     }
 
-    // tile_dim3 (upper 16 bits of group2[3])
-    if (numDims >= 4) {
-      group2 =
-          vecSet(b, group2, 3, b.shl(b.i32_val(blockShape[numDims - 4]), v16));
-    }
+    // tile_dim3 (upper 16 bits of group2[3]) is filled in later by the
+    // per-op descriptor filler.
   }
 
   /* group3 bit-field definition
@@ -582,50 +732,56 @@ TDMDescriptor createTDMDescriptor(RewriterBase &rewriter, Location loc,
   Value group3 = LLVM::ZeroOp::create(rewriter, loc, v4i32Ty);
   if (numDims == 5) {
     // tensor_dim3_stride (4th dimension from the end) — 48 bits split across
-    // group3[0] and the lower 16 bits of group3[1].
-    group3 = vecSet(b, group3, 0, tensorStride[numDims - 5]);
-    // tensor_dim4 (5th dim) — upper 16 of group3[1] and lower 16 of group3[2].
-    group3 = vecSet(b, group3, 1, b.shl(tensorShape[numDims - 5], v16));
-    // Compose group3[2] = tensor_dim4_hi16 | (tile_dim4 << 16) in one write.
-    Value g3_2 = b.or_(b.lshr(tensorShape[numDims - 5], v16),
-                       b.shl(b.i32_val(blockShape[numDims - 5]), v16));
-    group3 = vecSet(b, group3, 2, g3_2);
+    // group3[0] (low 32) and the lower 16 bits of group3[1] (high 16).
+    group3 = vecSet(b, group3, 0, tensorStrideLo32[numDims - 5]);
+    // group3[1] = stride_hi16 | (tensor_dim4_lo16 << 16)
+    Value g3_1 = b.or_(tensorStrideHi16[numDims - 5],
+                       b.shl(tensorShape[numDims - 5], v16));
+    group3 = vecSet(b, group3, 1, g3_1);
+    // Lower 16 of group3[2] is the high half of tensor_dim4; upper 16
+    // (tile_dim4) is filled later by the per-op descriptor filler.
+    group3 = vecSet(b, group3, 2, b.lshr(tensorShape[numDims - 5], v16));
   }
 
-  return TDMDescriptor{group0, group1, group2, group3};
+  return {group0, group1, group2, group3};
 }
 
-// Fill TDM descriptor for regular load/store operations (1D-5D tensors)
+// Fill a TDM descriptor for regular load/store (1D-5D).  With `warpUsedHint`
+// (axis-aligned, see TritonAMDGPUOps.td), tile_dim* are re-encoded against
+// K-based `warpsPerCTA` and `warpId` is XOR-anchored by `lsb(hint)`; without
+// a hint, basis defaults to {0..log2K-1}.
 void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
                        const LLVMTypeConverter *typeConverter, Type elementType,
                        SmallVector<int64_t> shapePerCTA, int numWarps,
-                       unsigned padInterval, unsigned padAmount, Value &group0,
-                       Value &group1,
-                       std::optional<std::reference_wrapper<Value>> group2,
-                       std::optional<std::reference_wrapper<Value>> group3,
-                       SmallVector<Value> offset, ArrayRef<Value> dstPtrs,
-                       Value pred, Value multicastMask, Value barrierPtr,
+                       unsigned padInterval, unsigned padAmount,
+                       MutableArrayRef<Value> groups, SmallVector<Value> offset,
+                       ArrayRef<Value> dstPtrs, Value pred, Value multicastMask,
+                       Value barrierPtr,
                        const triton::LinearLayout &sharedLayout, Value ctaId,
-                       bool isStore, ArrayRef<unsigned> warpsPerCTA) {
+                       bool isStore, ArrayRef<unsigned> warpsPerCTA,
+                       std::optional<uint32_t> warpUsedHint, bool isPureForm) {
   size_t numDims = offset.size();
   assert(numDims >= 1 && numDims <= 5 && "TDM supports 1D to 5D tensors.");
   assert(!dstPtrs.empty() && "dstPtrs cannot be empty");
+  assert(warpsPerCTA.size() == numDims &&
+         "warpsPerCTA must have one entry per tensor dim");
+  assert((numDims <= 2 ? groups.size() == 2 : groups.size() == 4) &&
+         "groups must hold 2 (1D-2D) or 4 (3D-5D) vector entries");
 
   auto ctx = rewriter.getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
-  Type globalPtrTy = ptr_ty(ctx, 1);
   Type sharedPtrTy = ptr_ty(ctx, 3);
 
-  // Decode the full TDM descriptor to get all values
-  auto [srcPtr, tensorShape, tensorStride, decodedBlockShape] =
-      decodeTDMDescriptorFull(
-          rewriter, loc, group0, group1,
-          group2.has_value() ? std::optional<Value>(group2.value().get())
-                             : std::nullopt,
-          group3.has_value() ? std::optional<Value>(group3.value().get())
-                             : std::nullopt,
-          numDims);
+  // Tile dimensions are owned by this filler (computed below from
+  // shapePerCTA / warpsPerCTA), so the decoder skips them.
+  auto [_, tensorShape, tensorStride] =
+      decodeTDMDescriptorFull(rewriter, loc, groups, numDims);
+
+  // Per-warp tile shape; smaller-K hints scale this up so CTA coverage holds.
+  SmallVector<int64_t> tileShape(numDims);
+  for (size_t i = 0; i < numDims; ++i)
+    tileShape[i] = shapePerCTA[i] / static_cast<int64_t>(warpsPerCTA[i]);
 
   auto kMessage = str_attr("message");
   auto kWarp = str_attr("warp");
@@ -638,14 +794,23 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
                        .getCGALayout()
                        .getLinearLayout();
 
-  auto tdmLayout =
-      triton::gpu::getTDMLinearLayout(shapePerCTA, warpsPerCTA, cgaLayout);
+  auto tdmLayout = triton::gpu::getTDMLinearLayout(
+      shapePerCTA, warpsPerCTA, cgaLayout, numWarps, warpUsedHint);
 
   auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
 
+  // XOR warpId by i0 = lsb(hint) so the smallest active warp gets tile
+  // offset 0; the rest follow via the warp sublayout.
+  Value warpIdShifted = warpId;
+  if (warpUsedHint) {
+    uint32_t i0 = llvm::countr_zero(*warpUsedHint);
+    if (i0 != 0)
+      warpIdShifted = b.xor_(warpId, b.i32_val(i0));
+  }
+
   auto warpOffset = applyLinearLayout(
       loc, rewriter, tdmLayout,
-      {{kMessage, b.i32_val(0)}, {kWarp, warpId}, {kBlock, ctaId}});
+      {{kMessage, b.i32_val(0)}, {kWarp, warpIdShifted}, {kBlock, ctaId}});
 
   // Extract per-dimension offsets and update input offsets
   SmallVector<Value> globalOffset(numDims);
@@ -654,17 +819,16 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
     offset[i] = b.add(offset[i], globalOffset[i]);
   }
 
-  Value baseOffset = b.i32_val(0);
+  Value baseOffset = b.i64_val(0);
   for (size_t i = 0; i < numDims; ++i) {
-    Value dimOffset = b.mul(offset[i], tensorStride[i]);
+    Value dimOffset = b.mul(b.zext(i64_ty, offset[i]), tensorStride[i]);
     baseOffset = b.add(baseOffset, dimOffset);
   }
-  srcPtr = b.gep(globalPtrTy, elementType, srcPtr, baseOffset);
 
   auto tdmToShared = tdmLayout.invertAndCompose(sharedLayout);
   auto sharedOffsets = applyLinearLayout(
       loc, rewriter, tdmToShared,
-      {{kMessage, b.i32_val(0)}, {kWarp, warpId}, {kBlock, ctaId}});
+      {{kMessage, b.i32_val(0)}, {kWarp, warpIdShifted}, {kBlock, ctaId}});
 
   // Extract the offset and partition index from the result
   Value dstOffset = b.i32_val(0);
@@ -703,10 +867,10 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
   }
   dstPtr = b.gep(sharedPtrTy, elementType, dstPtr, dstOffset);
 
-  // Update tensor shapes based on offset
-  for (size_t i = 0; i < numDims; ++i) {
-    tensorShape[i] = b.smax(b.i32_val(0), b.sub(tensorShape[i], offset[i]));
-  }
+  // Update tensor shapes based on offset (shared signed clamp; see
+  // clampTensorDimByOffset).
+  for (size_t i = 0; i < numDims; ++i)
+    tensorShape[i] = clampTensorDimByOffset(b, tensorShape[i], offset[i]);
 
   // TDM store does not support padding in general. However, if the padding
   // interval equals the innermost dimension, we can support it by:
@@ -719,30 +883,54 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
   // This leverages HW OOB checking to skip padding elements while
   // preserving the original tensor shape if smaller. Note that the pre
   // conditions are checked in the verifier already
-  bool adjustedBlockShape = false;
+  int64_t encodedTileDim0 = tileShape[numDims - 1];
   if (isStore && padInterval > 0 && padAmount > 0) {
-    adjustedBlockShape = true;
-    Value originalTileDim0 = decodedBlockShape[numDims - 1];
-
-    // Adjust block shape (tile dimension) to include padding
-    decodedBlockShape[numDims - 1] =
-        b.add(originalTileDim0, b.i32_val(padAmount));
+    int64_t originalTileDim0 = tileShape[numDims - 1];
+    encodedTileDim0 = originalTileDim0 + padAmount;
 
     // Adjust tensor dimension to be min(tensor_dim0, original_tile_dim0)
-    Value cmp = b.icmp_ult(tensorShape[numDims - 1], originalTileDim0);
+    Value origTileVal = b.i32_val(originalTileDim0);
+    Value cmp = b.icmp_ult(tensorShape[numDims - 1], origTileVal);
     tensorShape[numDims - 1] =
-        b.select(cmp, tensorShape[numDims - 1], originalTileDim0);
+        b.select(cmp, tensorShape[numDims - 1], origTileVal);
   }
 
   // Update group0 with addresses
-  Value globalAddr = b.ptrtoint(i64_ty, srcPtr);
   Value ldsAddr = b.ptrtoint(i32_ty, dstPtr);
-  group0 = vecSet(b, group0, 0, pred);
+
+  // Pure form inherits pred from the descriptor (group0[0]); the per-warp
+  // active mask below still applies.
+  bool predIsInherited = false;
+  if (isPureForm) {
+    pred = vecGet(b, groups[0], 0);
+    predIsInherited = true; // equals group0[0] unless the mask below changes it
+  }
+
+  // Predicate off redundant warps: `((warpId ^ i0) & warpFreeMask) == 0`.
+  // `warpFreeMask` covers positions NOT in basisBits (or, without a hint,
+  // bits above log2(K)).
+  {
+    auto freeMasks = tdmLayout.getFreeVariableMasks();
+    int32_t warpFreeMask = freeMasks.lookup(kWarp);
+    if (warpFreeMask != 0) {
+      Value isActive = b.icmp_eq(b.and_(warpIdShifted, b.i32_val(warpFreeMask)),
+                                 b.i32_val(0));
+      Value layoutPred = b.select(isActive, b.i32_val(1), b.i32_val(0));
+      pred = b.and_(pred, layoutPred);
+      predIsInherited = false; // pred now differs from group0[0]
+    }
+  }
+  Value &group0 = groups[0];
+  Value &group1 = groups[1];
+  // Skip re-writing pred when it is exactly the descriptor's existing
+  // group0[0].
+  if (!predIsInherited)
+    group0 = vecSet(b, group0, 0, pred);
   group0 = vecSet(b, group0, 1, ldsAddr);
-  group0 = vecSet(b, group0, 2, b.trunc(i32_ty, globalAddr));
-  Value g0_3 = b.and_(vecGet(b, group0, 3), b.i32_val(1 << 31));
-  g0_3 = b.or_(g0_3, b.trunc(i32_ty, b.lshr(globalAddr, b.i64_val(32))));
-  group0 = vecSet(b, group0, 3, g0_3);
+  // Advance global_addr by the per-warp byte offset.
+  Value byteOffset =
+      b.mul(baseOffset, b.i64_val(elementType.getIntOrFloatBitWidth() / 8));
+  advanceGlobalAddr(rewriter, b, group0, byteOffset);
 
   // Update group1 with tensor shapes
   Value g1_0 = vecGet(b, group1, 0);
@@ -766,96 +954,86 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
     g1_1 =
         b.or_(g1_1, b.and_(b.lshr(b.ptrtoint(i32_ty, barrierPtr), b.i32_val(3)),
                            b.i32_val(0x00FFFF)));
-  } else {
+  } else if (!isPureForm) {
+    // Clear the barrier-enable bit when no barrier is supplied; pure form
+    // inherits the descriptor's barrier state.
     g1_0 = b.and_(g1_0, b.i32_val(0xFFFBFFFF));
   }
   group1 = vecSet(b, group1, 0, g1_0);
   group1 = vecSet(b, group1, 1, g1_1);
 
-  if (adjustedBlockShape) {
-    // Re-encode the adjusted tile_dim0 (block shape) into upper 16 bits of
-    // group1[3]. This is the same for 1D-5D tensors.
-    g1_3 = b.and_(g1_3, b.i32_val(0xFFFF));
-    g1_3 = b.or_(g1_3, b.shl(decodedBlockShape[numDims - 1], b.i32_val(16)));
-  }
+  // Re-encode tile_dim0..4 against the caller's `warpsPerCTA`
+  // (createTDMDescriptor assumed all numWarps).  Bit positions match the
+  // chart in createTDMDescriptor:
+  //   tile_dim0 -> group1[3]<31:16>, tile_dim1/2 -> group1[4]<15:0>/<31:16>,
+  //   tile_dim3 -> group2[3]<31:16>, tile_dim4 -> group3[2]<31:16>
+  g1_3 = b.and_(g1_3, b.i32_val(0xFFFF));
+  g1_3 = b.or_(g1_3, b.i32_val(encodedTileDim0 << 16));
   group1 = vecSet(b, group1, 3, g1_3);
+  if (numDims >= 2) {
+    Value g1_4 = b.i32_val(tileShape[numDims - 2] & 0xFFFF);
+    if (numDims >= 3)
+      g1_4 = b.or_(g1_4, b.i32_val(tileShape[numDims - 3] << 16));
+    group1 = vecSet(b, group1, 4, g1_4);
+  }
+  if (numDims >= 4) {
+    Value g2_3 = b.and_(vecGet(b, groups[2], 3), b.i32_val(0xFFFF));
+    g2_3 = b.or_(g2_3, b.i32_val(tileShape[numDims - 4] << 16));
+    groups[2] = vecSet(b, groups[2], 3, g2_3);
+  }
+  if (numDims == 5) {
+    Value g3_2 = b.and_(vecGet(b, groups[3], 2), b.i32_val(0xFFFF));
+    g3_2 = b.or_(g3_2, b.i32_val(tileShape[numDims - 5] << 16));
+    groups[3] = vecSet(b, groups[3], 2, g3_2);
+  }
 
   // Update group2/group3 for higher dimensions
-  if (numDims >= 3) {
-    Value &g2 = group2.value().get();
-    g2 = vecSet(b, g2, 0, tensorShape[numDims - 3]);
-  }
-
-  if (numDims >= 4) {
-    Value &g2 = group2.value().get();
-    g2 = vecSet(b, g2, 1, tensorShape[numDims - 4]);
-  }
-
+  if (numDims >= 3)
+    groups[2] = vecSet(b, groups[2], 0, tensorShape[numDims - 3]);
+  if (numDims >= 4)
+    groups[2] = vecSet(b, groups[2], 1, tensorShape[numDims - 4]);
   if (numDims == 5) {
-    Value &g3 = group3.value().get();
-    Value g3_1 = b.and_(vecGet(b, g3, 1), b.i32_val(0xFFFF));
+    Value g3_1 = b.and_(vecGet(b, groups[3], 1), b.i32_val(0xFFFF));
     g3_1 = b.or_(g3_1, b.shl(tensorShape[0], b.i32_val(16)));
-    g3 = vecSet(b, g3, 1, g3_1);
-    Value g3_2 = b.and_(vecGet(b, g3, 2), b.i32_val(0xFFFF << 16));
+    groups[3] = vecSet(b, groups[3], 1, g3_1);
+    Value g3_2 = b.and_(vecGet(b, groups[3], 2), b.i32_val(0xFFFF << 16));
     g3_2 = b.or_(g3_2, b.lshr(tensorShape[0], b.i32_val(16)));
-    g3 = vecSet(b, g3, 2, g3_2);
+    groups[3] = vecSet(b, groups[3], 2, g3_2);
   }
 }
 
-// Fill TDM descriptor for gather/scatter operations (2D only).
-// Gather reads from non-contiguous rows in global memory to LDS.
-// Scatter writes from LDS to non-contiguous rows in global memory.
-void fillTDMDescriptorForGatherScatter(
-    RewriterBase &rewriter, Location loc,
-    const LLVMTypeConverter *typeConverter, Type elementType,
+// Build the chunk-invariant part of a gather/scatter descriptor once, so the
+// per-chunk loop only re-stamps lds_addr instead of rebuilding group0.
+static void prepareGatherScatterDescriptorBase(
+    RewriterBase &rewriter, Location loc, Type elementType,
     SmallVector<int64_t> blockShape, unsigned padInterval, unsigned padAmount,
-    Value &group0, Value &group1, Value &group2, Value &group3,
-    Value ldsRowOffset, Value globalColOffset, Value ldsPtr, Value pred,
+    Value &group0, Value &group1, Value pred, Value multicastMask,
     Value barrierPtr, const triton::LinearLayout &cgaLayout, Value ctaId,
-    ArrayRef<Value> rowIndices, bool use32BitIndices, bool isGather) {
-  assert(!rowIndices.empty() && "Gather/scatter requires row indices.");
-
+    bool use32BitIndices, bool isGather) {
   auto ctx = rewriter.getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
   Type globalPtrTy = ptr_ty(ctx, 1);
-  Type sharedPtrTy = ptr_ty(ctx, 3);
 
-  // Decode descriptor to get tensor info
-  auto [globalPtr, tensorShape, tensorStride, decodedBlockShape] =
-      decodeTDMDescriptorFull(rewriter, loc, group0, group1,
-                              std::optional<Value>(group2),
-                              std::optional<Value>(group3),
-                              /*numDims=*/2);
+  // Decode descriptor to get tensor info (only group0/1 used for 2D).
+  Value descGroups[2] = {group0, group1};
+  auto [globalPtr, tensorShape, tensorStride] =
+      decodeTDMDescriptorFull(rewriter, loc, descGroups, /*numDims=*/2);
 
   // Apply CTA column offset to the base pointer.
   // Row positions are specified by rowIndices, so only column offset applies.
   auto kBlock = str_attr("block");
   auto cgaOffsets =
       applyLinearLayout(loc, rewriter, cgaLayout, {{kBlock, ctaId}});
-  Value cgaColOffset = b.mul(cgaOffsets[1].second, tensorStride[1]);
+  // tensorStride is i64 (48-bit slots); zext the i32 offsets before
+  // multiplying so we don't truncate to 32 bits.
+  Value cgaColOffsetElem = cgaOffsets[1].second;
+  Value cgaColOffset = b.mul(b.zext(i64_ty, cgaColOffsetElem), tensorStride[1]);
   globalPtr = b.gep(globalPtrTy, elementType, globalPtr, cgaColOffset);
 
-  // For scatter, only apply column offset to global address
-  // Row positions are specified by rowIndices
-  Value colOffset = b.mul(globalColOffset, tensorStride[1]);
-  globalPtr = b.gep(globalPtrTy, elementType, globalPtr, colOffset);
-
-  // Calculate LDS offset based on row offset only (column always starts at 0)
-  Value ldsOffset = b.mul(ldsRowOffset, b.i32_val(blockShape[1]));
-
-  // Apply padding if needed
-  if (padInterval > 0 && padAmount > 0) {
-    Value iVal = b.i32_val(log2(padInterval));
-    Value pVal = b.i32_val(log2(padAmount));
-    Value padOffset = b.shl(i32_ty, b.ashr(ldsOffset, iVal), pVal);
-    ldsOffset = b.add(ldsOffset, padOffset);
-  }
-  ldsPtr = b.gep(sharedPtrTy, elementType, ldsPtr, ldsOffset);
-
-  // Adjust column tensor shape for OOB handling - subtract column offset to
-  // get remaining elements.
-  tensorShape[1] = b.smax(b.i32_val(0), b.sub(tensorShape[1], globalColOffset));
+  // tensorShape[1] is the OOB extent carried by the descriptor (set once via
+  // update_tensor_descriptor set_bounds / clamp_bounds, like the contiguous
+  // copy).  No per-call column clamp here.
 
   // For scatter with padding (store-from-LDS): clamp tensor_dim0 to the
   // original column width so OOB checking drops padding elements before they
@@ -870,7 +1048,6 @@ void fillTDMDescriptorForGatherScatter(
 
   // Update group0 with addresses and enable gather/scatter mode
   Value globalAddr = b.ptrtoint(i64_ty, globalPtr);
-  Value ldsAddr = b.ptrtoint(i32_ty, ldsPtr);
 
   // Set gather/scatter bits: bit 31 = enable, bit 30 = 32-bit indices
   Value predWithGatherScatter = b.or_(pred, b.i32_val(1 << 31));
@@ -879,7 +1056,6 @@ void fillTDMDescriptorForGatherScatter(
   }
 
   group0 = vecSet(b, group0, 0, predWithGatherScatter);
-  group0 = vecSet(b, group0, 1, ldsAddr);
   group0 = vecSet(b, group0, 2, b.trunc(i32_ty, globalAddr));
 
   // group0[3]: preserve type bits, set global_addr upper 25 bits
@@ -897,8 +1073,10 @@ void fillTDMDescriptorForGatherScatter(
   g1_3 = b.or_(g1_3, b.lshr(tensorShape[0], b.i32_val(16)));
   group1 = vecSet(b, group1, 3, g1_3);
 
-  // Configure barrier
+  // Configure barrier and multicast mask
   Value g1_0 = vecGet(b, group1, 0);
+  if (multicastMask)
+    g1_0 = b.or_(g1_0, multicastMask);
   Value g1_1 = vecGet(b, group1, 1);
   if (barrierPtr) {
     g1_0 = b.or_(g1_0, b.shl(b.i32_val(1), b.i32_val(18)));
@@ -911,15 +1089,10 @@ void fillTDMDescriptorForGatherScatter(
   group1 = vecSet(b, group1, 0, g1_0);
   group1 = vecSet(b, group1, 1, g1_1);
 
-  // Set tile_dim1 (number of valid indices) in lower 16 bits of group1[4]
-  size_t numIndices = rowIndices.size();
-  Value g1_4 = b.and_(vecGet(b, group1, 4), b.i32_val(0xFFFF0000));
-  g1_4 = b.or_(g1_4, b.i32_val(numIndices & 0xFFFF));
-  group1 = vecSet(b, group1, 4, g1_4);
-
-  // Fix tile_dim0 for gather/scatter: createTDMDescriptor divides the column
-  // dimension across warps for regular load/store, but gather and scatter use
-  // row indices and need the full undivided column width.
+  // Encode tile_dim0 for gather/scatter as the full undivided column width:
+  // gather/scatter is row-indexed across all warps, so each TDM instruction
+  // covers the full row.  createTDMDescriptor leaves the upper 16 bits of
+  // group1[3] zero, so a plain OR is sufficient.
   if (blockShape.size() >= 2) {
     int64_t tileDim0 = blockShape.back();
 
@@ -932,6 +1105,25 @@ void fillTDMDescriptorForGatherScatter(
     g1_3_gs = b.or_(g1_3_gs, b.i32_val(tileDim0 << 16));
     group1 = vecSet(b, group1, 3, g1_3_gs);
   }
+}
+
+// Fill the per-chunk parts of a gather/scatter descriptor on top of the base.
+static void fillGatherScatterChunk(RewriterBase &rewriter, Location loc,
+                                   Value &group0, Value &group1, Value &group2,
+                                   Value &group3, Value ldsAddr,
+                                   ArrayRef<Value> rowIndices,
+                                   bool use32BitIndices) {
+  assert(!rowIndices.empty() && "Gather/scatter requires row indices.");
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+
+  // group0[1]: lds_addr
+  group0 = vecSet(b, group0, 1, ldsAddr);
+
+  // tile_dim1 (group1[4] lower 16 bits): number of valid indices
+  size_t numIndices = rowIndices.size();
+  Value g1_4 = b.and_(vecGet(b, group1, 4), b.i32_val(0xFFFF0000));
+  g1_4 = b.or_(g1_4, b.i32_val(numIndices & 0xFFFF));
+  group1 = vecSet(b, group1, 4, g1_4);
 
   // Fill group2 and group3 with row indices
   if (use32BitIndices) {
@@ -1019,48 +1211,29 @@ void emitTDMIntrinsic(RewriterBase &rewriter, Location loc,
                       Value multicastMask, Value barrier,
                       const triton::LinearLayout &instrSharedLayout,
                       Value ctaId, bool isLoad, ArrayRef<unsigned> warpsPerCTA,
-                      int32_t auxBits) {
+                      int32_t auxBits,
+                      std::optional<uint32_t> warpUsedHint = std::nullopt,
+                      bool isPureForm = false) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto v4i32Ty = VectorType::get(4, rewriter.getI32Type());
   auto v8i32Ty = VectorType::get(8, rewriter.getI32Type());
-  Value group4Zero = LLVM::ZeroOp::create(rewriter, loc, v8i32Ty);
 
-  if (numDims > 2) {
-    Value group0 = desc[0];
-    Value group1 = desc[1];
-    Value group2 = desc[2];
-    Value group3 = desc[3];
+  SmallVector<Value, 4> groups(desc.begin(),
+                               desc.begin() + (numDims > 2 ? 4 : 2));
+  fillTDMDescriptor(rewriter, loc, typeConverter, elementType,
+                    effectiveBlockShape, numWarps, padInterval, padAmount,
+                    groups, globalOffset, instrDstPtrs, pred, multicastMask,
+                    barrier, instrSharedLayout, ctaId, !isLoad, warpsPerCTA,
+                    warpUsedHint, isPureForm);
 
-    fillTDMDescriptor(rewriter, loc, typeConverter, elementType,
-                      effectiveBlockShape, numWarps, padInterval, padAmount,
-                      group0, group1, std::ref(group2), std::ref(group3),
-                      globalOffset, instrDstPtrs, pred, multicastMask, barrier,
-                      instrSharedLayout, ctaId, !isLoad, warpsPerCTA);
-
-    const char *intrinsicName = isLoad ? "llvm.amdgcn.tensor.load.to.lds"
-                                       : "llvm.amdgcn.tensor.store.from.lds";
-    LLVM::createLLVMIntrinsicCallOp(
-        rewriter, loc, intrinsicName, {},
-        {group0, group1, group2, group3, group4Zero, b.i32_val(auxBits)});
-  } else {
-    Value group0 = desc[0];
-    Value group1 = desc[1];
-
-    fillTDMDescriptor(rewriter, loc, typeConverter, elementType,
-                      effectiveBlockShape, numWarps, padInterval, padAmount,
-                      group0, group1, std::nullopt, std::nullopt, globalOffset,
-                      instrDstPtrs, pred, multicastMask, barrier,
-                      instrSharedLayout, ctaId, !isLoad, warpsPerCTA);
-
-    Value group2Zero = LLVM::ZeroOp::create(rewriter, loc, v4i32Ty);
-    Value group3Zero = LLVM::ZeroOp::create(rewriter, loc, v4i32Ty);
-
-    const char *intrinsicName = isLoad ? "llvm.amdgcn.tensor.load.to.lds"
-                                       : "llvm.amdgcn.tensor.store.from.lds";
-    LLVM::createLLVMIntrinsicCallOp(rewriter, loc, intrinsicName, {},
-                                    {group0, group1, group2Zero, group3Zero,
-                                     group4Zero, b.i32_val(auxBits)});
-  }
+  // Pad to 4 vector groups (intrinsic always takes 4 group operands).
+  while (groups.size() < 4)
+    groups.push_back(LLVM::ZeroOp::create(rewriter, loc, v4i32Ty));
+  groups.push_back(LLVM::ZeroOp::create(rewriter, loc, v8i32Ty)); // group4
+  groups.push_back(b.i32_val(auxBits));
+  const char *intrinsicName = isLoad ? "llvm.amdgcn.tensor.load.to.lds"
+                                     : "llvm.amdgcn.tensor.store.from.lds";
+  LLVM::createLLVMIntrinsicCallOp(rewriter, loc, intrinsicName, {}, groups);
 }
 
 } // namespace
@@ -1081,16 +1254,25 @@ void emitTDMLoadStore(RewriterBase &rewriter, Location loc,
                       Value pred, Value multicastMask, Type elementType,
                       Value barrierPtr, bool isLoad,
                       const triton::LinearLayout &sharedLayout,
-                      Attribute encoding, Value ctaId, int32_t auxBits) {
+                      Attribute encoding, Value ctaId, int32_t auxBits,
+                      std::optional<uint32_t> warpUsedHint, bool isPureForm) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   size_t numDims = blockShape.size();
   assert(numDims <= 5);
 
   auto partitionedEnc = dyn_cast<PartitionedSharedEncodingAttr>(encoding);
 
-  // Compute warp distribution -- partition-aligned when needed.
+  // With a hint, derive the distribution from K = popcount(hint) instead
+  // of numWarps; verifier guarantees single-instruction emission (incl.
+  // partitioned encodings).  Inactive warps become HW no-ops via
+  // fillTDMDescriptor's free-variable-mask predication (XOR-anchored at i0).
+  int effectiveWarps = warpUsedHint ? llvm::popcount(*warpUsedHint) : numWarps;
+
   auto [warpsPerCTA, numTDMInstructions] =
-      distributeTDMWarpsAlignToPartition(blockShape, numWarps, encoding);
+      distributeTDMWarpsAlignToPartition(blockShape, effectiveWarps, encoding);
+  assert((!warpUsedHint || numTDMInstructions == 1) &&
+         "verifier should guarantee single-instruction emission for the "
+         "hinted path");
 
   // Fast path: single instruction covers the entire block.
   if (numTDMInstructions == 1) {
@@ -1098,7 +1280,7 @@ void emitTDMLoadStore(RewriterBase &rewriter, Location loc,
                      to_vector(blockShape), numWarps, padInterval, padAmount,
                      to_vector(offset), dstPtrs, pred, multicastMask,
                      barrierPtr, sharedLayout, ctaId, isLoad, warpsPerCTA,
-                     auxBits);
+                     auxBits, warpUsedHint, isPureForm);
     return;
   }
 
@@ -1162,7 +1344,8 @@ void emitTDMLoadStore(RewriterBase &rewriter, Location loc,
     emitTDMIntrinsic(rewriter, loc, typeConverter, desc, numDims, elementType,
                      effectiveBlockShape, numWarps, padInterval, padAmount,
                      globalOffset, instrDstPtrs, pred, multicastMask, barrier,
-                     sliceLayout, ctaId, isLoad, warpsPerCTA, auxBits);
+                     sliceLayout, ctaId, isLoad, warpsPerCTA, auxBits,
+                     warpUsedHint, isPureForm);
   }
 }
 
@@ -1170,20 +1353,20 @@ size_t getTDMGatherScatterInstrinsicCount(RankedTensorType indicesType) {
   return analyzeGatherScatterLayout(indicesType).numInstructions;
 }
 
-void emitTDMGatherScatter(RewriterBase &rewriter, Location loc,
-                          const LLVMTypeConverter *typeConverter,
-                          ArrayRef<Value> desc, ArrayRef<int64_t> blockShape,
-                          unsigned padInterval, unsigned padAmount,
-                          Value ldsPtr, Value pred, Type elementType,
-                          Value barrierPtr,
-                          const triton::LinearLayout &cgaLayout, Value ctaId,
-                          ArrayRef<Value> rowIndices, Value colOffset,
-                          bool isGather, int numWarps,
-                          RankedTensorType indicesType) {
+LogicalResult
+emitTDMGatherScatter(RewriterBase &rewriter, Location loc,
+                     const LLVMTypeConverter *typeConverter,
+                     ArrayRef<Value> desc, ArrayRef<int64_t> blockShape,
+                     unsigned padInterval, unsigned padAmount, Value ldsPtr,
+                     Value multicastMask, Type elementType, Value barrierPtr,
+                     const triton::LinearLayout &cgaLayout, Value ctaId,
+                     ArrayRef<Value> rowIndices, bool isGather, int numWarps,
+                     RankedTensorType indicesType) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
   assert(!rowIndices.empty() && "Gather/scatter requires row indices");
-  assert(colOffset && "Gather/scatter requires column offset");
+
+  Value pred = vecGet(b, desc[0], 0);
 
   bool use32BitIndices =
       indicesType.getElementType().getIntOrFloatBitWidth() == 32;
@@ -1223,20 +1406,15 @@ void emitTDMGatherScatter(RewriterBase &rewriter, Location loc,
     pred = b.select(inRange, pred, b.i32_val(0));
   }
 
-  // Precompute LDS row offset for each instruction batch via
-  // applyLinearLayout with the actual register index and warp ID.
-  SmallVector<Value> batchLdsOffsets;
+  // chunk 0's LDS row offset (per warp); chunks 1..N-1 derive theirs as a
+  // compile-time-constant delta off chunk 0 below.
   auto kBlock = rewriter.getStringAttr("block");
-  for (size_t startIdx = 0; startIdx < effectiveRowIndices.size();
-       startIdx += maxIndicesPerInstr) {
-    auto offsets = applyLinearLayout(loc, rewriter, indexLL,
-                                     {{kRegister, b.i32_val(startIdx)},
-                                      {kLane, b.i32_val(0)},
-                                      {kWarp, warpId},
-                                      {kBlock, b.i32_val(0)}});
-    batchLdsOffsets.push_back(offsets[0].second);
-  }
-  assert(batchLdsOffsets.size() == analysis.numInstructions);
+  Value chunk0RowOffset = applyLinearLayout(loc, rewriter, indexLL,
+                                            {{kRegister, b.i32_val(0)},
+                                             {kLane, b.i32_val(0)},
+                                             {kWarp, warpId},
+                                             {kBlock, b.i32_val(0)}})[0]
+                              .second;
 
   size_t numIndicesPerWarp = effectiveRowIndices.size();
 
@@ -1250,6 +1428,23 @@ void emitTDMGatherScatter(RewriterBase &rewriter, Location loc,
   Value group2Zero = LLVM::ZeroOp::create(rewriter, loc, v4i32Ty);
   Value group3Zero = LLVM::ZeroOp::create(rewriter, loc, v4i32Ty);
 
+  Type sharedPtrTy = ptr_ty(rewriter.getContext(), 3);
+  Value chunk0LdsAddr;
+
+  // The lds-trick scales each chunk's element-offset delta to bytes; the
+  // gather/scatter verifier guarantees >=1-byte elements, so this never
+  // truncates to 0.
+  unsigned elemBytes = elementType.getIntOrFloatBitWidth() / 8;
+
+  // Build the chunk-invariant base once; the loop below only re-stamps the
+  // per-chunk lds_addr and indices.
+  Value baseGroup0 = group0In;
+  Value baseGroup1 = group1In;
+  prepareGatherScatterDescriptorBase(
+      rewriter, loc, elementType, to_vector(blockShape), padInterval, padAmount,
+      baseGroup0, baseGroup1, pred, multicastMask, barrierPtr, cgaLayout, ctaId,
+      use32BitIndices, isGather);
+
   // Issue multiple TDM instructions if needed
   for (size_t instrIdx = 0; instrIdx < analysis.numInstructions; ++instrIdx) {
     size_t startIdx = instrIdx * maxIndicesPerInstr;
@@ -1259,19 +1454,53 @@ void emitTDMGatherScatter(RewriterBase &rewriter, Location loc,
     SmallVector<Value> batchIndices(effectiveRowIndices.begin() + startIdx,
                                     effectiveRowIndices.begin() + endIdx);
 
-    // Make copies of the descriptor groups for this iteration
-    Value g0 = group0In;
-    Value g1 = group1In;
+    Value g0 = baseGroup0;
+    Value g1 = baseGroup1;
     Value g2 = group2Zero;
     Value g3 = group3Zero;
 
-    Value ldsRowOffset = batchLdsOffsets[instrIdx];
+    // Per-chunk lds_addr (g0[1]): chunk 0 does the full per-warp computation;
+    // chunks 1..N-1 are chunk0_addr + a compile-time-constant byte delta, so
+    // the backend emits `s_add_co_i32 sX, chunk0_addr, <imm>` per chunk instead
+    // of a separate per-chunk LDS-address SGPR.
+    Value ldsAddr;
+    if (instrIdx == 0) {
+      Value ldsOffset = b.mul(chunk0RowOffset, b.i32_val(blockShape[1]));
+      if (padInterval > 0 && padAmount > 0) {
+        Value iVal = b.i32_val(log2(padInterval));
+        Value pVal = b.i32_val(log2(padAmount));
+        Value padOffset = b.shl(i32_ty, b.ashr(ldsOffset, iVal), pVal);
+        ldsOffset = b.add(ldsOffset, padOffset);
+      }
+      ldsAddr = b.ptrtoint(i32_ty,
+                           b.gep(sharedPtrTy, elementType, ldsPtr, ldsOffset));
+      chunk0LdsAddr = ldsAddr;
+    } else {
+      // chunk i's register-offset delta from chunk 0, evaluated at warp 0.
+      // applyLinearLayout is linear in `register`, so the per-warp term cancels
+      // (LL(register=0) == 0) and the delta is a compile-time constant.  Adding
+      // it to chunk0's address (rather than XOR-ing, as applyLinearLayout
+      // would) is exact because the index layout is a permutation matrix
+      // (distributed / LinearEncodingAttr invariant): register and warp own
+      // disjoint output bits, so XOR == integer add for these layouts.
+      int64_t rowDelta = indexLL
+                             .apply({{kRegister, (int32_t)startIdx},
+                                     {kLane, 0},
+                                     {kWarp, 0},
+                                     {kBlock, 0}})[0]
+                             .second;
+      int64_t elemDelta = rowDelta * blockShape[1];
+      if (padInterval > 0 && padAmount > 0) {
+        // padInterval divides the innermost block dim (enforced by the
+        // verifier) and elemDelta is a multiple of it, so pad() distributes:
+        // pad(a+delta) == pad(a) + pad(delta).
+        elemDelta += (elemDelta / padInterval) * padAmount;
+      }
+      ldsAddr = b.add(chunk0LdsAddr, b.i32_val(elemDelta * (int64_t)elemBytes));
+    }
 
-    fillTDMDescriptorForGatherScatter(
-        rewriter, loc, typeConverter, elementType, to_vector(blockShape),
-        padInterval, padAmount, g0, g1, g2, g3, ldsRowOffset, colOffset, ldsPtr,
-        pred, barrierPtr, cgaLayout, ctaId, batchIndices, use32BitIndices,
-        isGather);
+    fillGatherScatterChunk(rewriter, loc, g0, g1, g2, g3, ldsAddr, batchIndices,
+                           use32BitIndices);
 
     auto v8i32Ty = VectorType::get(8, rewriter.getI32Type());
     Value group4Zero = LLVM::ZeroOp::create(rewriter, loc, v8i32Ty);
@@ -1281,6 +1510,7 @@ void emitTDMGatherScatter(RewriterBase &rewriter, Location loc,
     LLVM::createLLVMIntrinsicCallOp(rewriter, loc, intrinsicName, {},
                                     {g0, g1, g2, g3, group4Zero, b.i32_val(0)});
   }
+  return success();
 }
 
 SmallVector<Value> emitTDMPrefetch(RewriterBase &rewriter, Location loc,
@@ -1305,23 +1535,15 @@ SmallVector<Value> emitTDMPrefetch(RewriterBase &rewriter, Location loc,
   Type globalPtrTy = ptr_ty(loc.getContext(), 1);
 
   // Decode TDM descriptor to get the base pointer, shape, and strides.
-  // desc now has 2 (2D) or 4 (3D-5D) vector entries.
-  Value group0 = desc[0];
-  Value group1 = desc[1];
-  std::optional<Value> group2;
-  std::optional<Value> group3;
-  if (numDims > 2) {
-    group2 = desc[2];
-    group3 = desc[3];
-  }
-  auto [basePtr, tensorShape, tensorStride, decodedBlockShape] =
-      mlir::LLVM::AMD::decodeTDMDescriptorFull(rewriter, loc, group0, group1,
-                                               group2, group3, numDims);
+  // desc has 2 (2D) or 4 (3D-5D) vector entries.
+  auto [basePtr, tensorShape, tensorStride] =
+      mlir::LLVM::AMD::decodeTDMDescriptorFull(rewriter, loc, desc, numDims);
 
   auto dot64 = [&](ArrayRef<Value> indices, ArrayRef<Value> strides) {
     Value ret = b.i64_val(0);
     for (auto [index, stride] : llvm::zip(indices, strides)) {
-      ret = b.add(ret, b.mul(b.zext(i64_ty, index), b.zext(i64_ty, stride)));
+      assert(stride.getType() == i64_ty && "Expected TDM stride to be i64.");
+      ret = b.add(ret, b.mul(b.zext(i64_ty, index), stride));
     }
     return ret;
   };
@@ -1332,7 +1554,7 @@ SmallVector<Value> emitTDMPrefetch(RewriterBase &rewriter, Location loc,
 
   // Calculate the total tensor size for bounds checking.
   Value linearTensorSize =
-      b.mul(b.zext(i64_ty, tensorShape[0]), b.zext(i64_ty, tensorStride[0]));
+      b.mul(b.zext(i64_ty, tensorShape[0]), tensorStride[0]);
 
   // Calculate maximum allowed offset from tilePtr before going out of bounds
   Value maxOffsetFromTile = b.sub(linearTensorSize, tileOffset);
@@ -1359,7 +1581,7 @@ SmallVector<Value> emitTDMPrefetch(RewriterBase &rewriter, Location loc,
 
   // Adjust the inner stride (always 1) to the number of elements per prefetch
   auto scaledStride = tensorStride;
-  scaledStride.back() = b.i32_val(elemPerPrefetch);
+  scaledStride.back() = b.i64_val(elemPerPrefetch);
 
   auto baseIndices = applyLinearLayout(loc, rewriter, ll,
                                        {{kRegister, b.i32_val(0)},

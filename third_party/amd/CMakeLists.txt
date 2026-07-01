@@ -1,4 +1,6 @@
-# @EUGO_CHANGE: @begin - no AMD support
+# @EUGO_CHANGE: @begin - no AMD support (CUDA-only fork). Upstream's current amd/CMakeLists.txt is
+# kept below commented-out (not deleted) so the AMD backend is never wired into the build and the
+# next upstream edit re-conflicts here. See .eugo/upstream_sync_plan.md §2.3.
 # include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 # include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
 # add_subdirectory(include)
@@ -8,7 +10,7 @@
 #   include_directories(${LLD_INCLUDE_DIRS})
 #   message(STATUS "Found LLD distro-package @ ${LLD_DIR} and LLD include dirs @ ${LLD_INCLUDE_DIRS}")
 #   add_triton_plugin(TritonAMD ${CMAKE_CURRENT_SOURCE_DIR}/python/triton_amd.cc LINK_LIBS TritonAMDGPUToLLVM TritonAMDGPUTransforms TritonAMDGPUDialectToLLVM)
-#   target_link_libraries(TritonAMD PRIVATE Python3::Module pybind11::headers lldCommon lldELF)
+#   target_link_libraries(TritonAMD PRIVATE Python3::Module nanobind-static lldCommon lldELF)
 # endif()
 # add_subdirectory(test)
 # @EUGO_CHANGE: @end - no AMD support

@@ -6,10 +6,10 @@
 # Format: <path>\t<count>
 bin/__eugo_version_for_posterity_most_recent_triton_RegisterTritonDialects.h	26
 bin/__eugo_version_for_posterity_older_triton_RegisterTritonDialects.h	26
-CMakeLists.txt	26
+CMakeLists.txt	29
 lib/Conversion/TritonGPUToLLVM/CMakeLists.txt	1
 lib/Target/LLVMIR/CMakeLists.txt	1
-pyproject.toml	9
+pyproject.toml	10
 test/CMakeLists.txt	2
 test/lib/CMakeLists.txt	2
 third_party/amd/CMakeLists.txt	2
@@ -22,10 +22,15 @@ third_party/amd/include/TritonAMDGPUToLLVM/CMakeLists.txt	1
 third_party/amd/include/TritonAMDGPUToLLVM/Passes.h	2
 third_party/amd/include/TritonAMDGPUTransforms/CMakeLists.txt	1
 third_party/amd/include/TritonAMDGPUTransforms/Passes.h	2
-third_party/proton/CMakeLists.txt	4
-third_party/proton/csrc/lib/Driver/Device.cpp	3
+third_party/proton/CMakeLists.txt	6
+third_party/proton/csrc/lib/Backend/Backend.cpp	9
+third_party/proton/csrc/lib/Driver/CMakeLists.txt	4
 third_party/proton/csrc/lib/Driver/GPU/HipApi.cpp	2
 third_party/proton/csrc/lib/Driver/GPU/HsaApi.cpp	2
 third_party/proton/csrc/lib/Driver/GPU/RoctracerApi.cpp	2
-third_party/proton/csrc/lib/Profiler/RocTracer/RoctracerProfiler.cpp	2
+third_party/proton/csrc/lib/Profiler/CMakeLists.txt	2
+third_party/proton/csrc/lib/Runtime/CMakeLists.txt	2
 third_party/proton/csrc/lib/Session/Session.cpp	2
+third_party/proton/Dialect/CMakeLists.txt	2
+third_party/proton/Dialect/include/Conversion/ProtonGPUToLLVM/CMakeLists.txt	2
+third_party/proton/Dialect/lib/ProtonGPUToLLVM/CMakeLists.txt	2

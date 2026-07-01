@@ -6,21 +6,33 @@ if(POLICY CMP0116)
   cmake_policy(SET CMP0116 OLD)
 endif()
 
-# include(ExternalProject) # @EUGO_CHANGE - we don't use ExternalProject
-
-set(CMAKE_CXX_STANDARD 17) # @EUGO_CHANGE: # See bullet (5) in `info.md` in `protomolecule/dependencies/native/triton/info.md`
-set(CMAKE_CXX_EXTENSIONS ON)
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-
-set(CMAKE_INCLUDE_CURRENT_DIR ON)
-
 project(triton CXX C)
 include(CTest)
 include(GNUInstallDirs)
 
+# @EUGO_CHANGE: @begin - Eugo builds with C++23, not upstream's C++17. Upstream's line (commented, not
+# deleted, so the next merge re-conflicts on it):
+# set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 23)
+# @EUGO_CHANGE: @end
+set(CMAKE_INCLUDE_CURRENT_DIR ON)
+# @EUGO_CHANGE: @begin
+# CONVERGENCE (markers dropped WITH INTENT, not silently): our HEAD previously carried these as separate
+# @EUGO_CHANGE lines, but upstream now matches us, so they're consolidated here instead of duplicated:
+#   - upstream now sets `CMAKE_INCLUDE_CURRENT_DIR ON` itself (the line above).
+#   - upstream no longer calls include(ExternalProject); kept commented for next-merge visibility:
+# include(ExternalProject)   # we don't use ExternalProject
+# STILL-DIVERGENT: we additionally set the two below to replace upstream's inline `-fPIC -std=gnu++17`
+# (which we strip from CMAKE_CXX_FLAGS further down; see protomolecule triton info.md bullet 5).
+set(CMAKE_CXX_EXTENSIONS ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+# @EUGO_CHANGE: @end
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
-# Options
+################################################################################
+# Triton configuration
+################################################################################
+
 option(TRITON_BUILD_PYTHON_MODULE "Build Python Triton bindings" OFF)
 option(TRITON_BUILD_PROTON "Build the Triton Proton profiler" ON)
 option(TRITON_BUILD_UT "Build C++ Triton Unit Tests" ON)
@@ -124,7 +136,7 @@ set_property(
   APPEND
   PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/build_helpers.py"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/llvm-hash.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/llvm-info.json"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/json-version.txt"
 )
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -184,7 +196,6 @@ if (TRITON_PARALLEL_LINK_JOBS)
     set(CMAKE_JOB_POOL_LINK link_job_pool)
 endif()
 
-
 # Ensure Python3 vars are set correctly
 # used conditionally in this file and by lit tests
 
@@ -223,10 +234,10 @@ else()
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -D__STDC_FORMAT_MACROS")
 endif()
 
-
-# #########
+################################################################################
 # LLVM
-# #########
+################################################################################
+
 if(NOT MLIR_DIR)
   set(MLIR_DIR ${LLVM_LIBRARY_DIR}/cmake/mlir)
 endif()
@@ -245,7 +256,10 @@ include(TableGen) # required by AddMLIR
 include(AddLLVM)
 include(AddMLIR)
 
+################################################################################
 # Utilities
+################################################################################
+
 function(add_triton_object name)
   cmake_parse_arguments(ARG "" "" "DEPENDS;LINK_LIBS" ${ARGN})
   add_library(${name} OBJECT)
@@ -253,9 +267,6 @@ function(add_triton_object name)
     PRIVATE ${ARG_UNPARSED_ARGUMENTS}
     INTERFACE $<TARGET_OBJECTS:${name}>
   )
-
-
-  # add_library(${name} OBJECT ${ARG_UNPARSED_ARGUMENTS})
   if(ARG_DEPENDS)
     add_dependencies(${name} ${ARG_DEPENDS})
   endif()
@@ -277,12 +288,18 @@ function(add_triton_plugin name)
   add_triton_object(${name} ${ARGN})
 endfunction()
 
-# Disable warnings that show up in external code (gtest;pybind11)
+################################################################################
+# Compiler flags
+################################################################################
+
+# Disable warnings that show up in external code (gtest;nanobind)
 if(NOT MSVC)
   # @EUGO_CHANGE: @begin keep exceptions + RTTI propagated.
   # Upstream applies `set($<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti per-target>)` via
   # `target_compile_options(${name} PRIVATE ${TRITON_DISABLE_EH_RTTI_FLAGS})` inside
   # add_triton_library(). We force this empty so exceptions and RTTI propagate.
+  # Upstream's line (commented, not deleted, so the next merge re-conflicts on it):
+  # set(TRITON_DISABLE_EH_RTTI_FLAGS "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>")
   set(TRITON_DISABLE_EH_RTTI_FLAGS "")
   # @EUGO_CHANGE: @end
 
@@ -300,6 +317,8 @@ if(NOT MSVC)
   # @EUGO_CHANGE: @begin: dropped `-Werror` (warnings should stay warnings, not become hard build failures);
   # added `-Wno-error` defensively in case `-Werror` slips in via another path. `-Wno-covered-switch-default`
   # silences a noisy clang warning about `default:` cases in fully-covered enum switches — harmless.
+  # Upstream's line (commented, not deleted, so the next merge re-conflicts on it):
+  # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror -Wno-covered-switch-default ")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-error -Wno-covered-switch-default ")
   # @EUGO_CHANGE: @end
 
@@ -315,7 +334,6 @@ include_directories(${PROJECT_BINARY_DIR}/include) # Tablegen'd files
 include_directories(${PROJECT_SOURCE_DIR}/third_party)
 include_directories(${PROJECT_BINARY_DIR}/third_party) # Tablegen'd files
 
-# link_directories(${LLVM_LIBRARY_DIR})
 add_subdirectory(include)
 add_subdirectory(lib)
 
@@ -326,9 +344,10 @@ if (NOT WIN32 AND NOT APPLE AND NOT BSD)
   # link_libraries(stdc++fs) # @EUGO_CHANGE - this library is libstc++ specific. And it only applies to really old (10+ years) GCC compilers because in modern versions it doesn't exist as standalone library (just part of stdc++)
 endif()
 
-# -----
+################################################################################
+# Python module
+################################################################################
 
-# ------
 if(TRITON_BUILD_PYTHON_MODULE)
   message(STATUS "Adding Python module")
   set(PYTHON_SRC_PATH ${CMAKE_CURRENT_SOURCE_DIR}/python/src)
@@ -336,7 +355,21 @@ if(TRITON_BUILD_PYTHON_MODULE)
 
   # Python Interpreter is used to run lit tests
   find_package(Python3 REQUIRED COMPONENTS Development.Module Interpreter)
-  find_package(pybind11 CONFIG REQUIRED HINTS "${Python3_SITELIB}")
+  # nanobind expects find_package(Python) which sets Python::Module target
+  # and Python_* variables. Triton uses find_package(Python3) instead.
+  # Bridge the two by aliasing the target and forwarding variables.
+  if(NOT TARGET Python::Module)
+    add_library(Python::Module ALIAS Python3::Module)
+    set(Python_EXECUTABLE "${Python3_EXECUTABLE}")
+    set(Python_INCLUDE_DIRS "${Python3_INCLUDE_DIRS}")
+    set(Python_SOABI "${Python3_SOABI}")
+    set(Python_VERSION "${Python3_VERSION}")
+    set(Python_INTERPRETER_ID "${Python3_INTERPRETER_ID}")
+  endif()
+
+  find_package(nanobind CONFIG REQUIRED HINTS "${Python3_SITELIB}")
+  nanobind_build_library(nanobind-static)
+  target_link_libraries(nanobind-static PRIVATE Python3::Module)
 
   foreach(CODEGEN_BACKEND ${TRITON_CODEGEN_BACKENDS})
     add_subdirectory(third_party/${CODEGEN_BACKEND})
@@ -400,29 +433,8 @@ if(TRITON_BUILD_PYTHON_MODULE)
     # LLVMAMDGPUAsmParser # @EUGO_CHANGE - no AMD support
 
     Python3::Module
-    pybind11::headers
-
+    nanobind-static
   )
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64" OR # Linux arm64
-     CMAKE_SYSTEM_PROCESSOR MATCHES "arm64" OR # macOS arm64
-     CMAKE_OSX_ARCHITECTURES MATCHES "arm64")  # also macOS arm64
-      list(APPEND TRITON_LIBRARIES
-          LLVMAArch64CodeGen
-          LLVMAArch64AsmParser
-      )
-  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64" OR CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64")
-      list(APPEND TRITON_LIBRARIES
-          LLVMX86CodeGen
-          LLVMX86AsmParser
-      )
-  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "ppc64le")
-      list(APPEND TRITON_LIBRARIES
-        LLVMPowerPCAsmParser
-        LLVMPowerPCCodeGen
-      )
-  else()
-    message(FATAL_ERROR "LLVM codegen/ASM parser libs: This HW architecture (${CMAKE_SYSTEM_PROCESSOR}) is not configured in cmake lib dependencies.")
-  endif()
 
   # Define triton library
   string(JOIN "," TRITON_BACKENDS_TUPLE ${TRITON_CODEGEN_BACKENDS})
@@ -447,7 +459,6 @@ if(TRITON_BUILD_PYTHON_MODULE)
 
   # Link triton with its dependencies
   target_link_libraries(triton PRIVATE ${TRITON_LIBRARIES})
-
 
   # Do not propagate libraries that libtriton depends on. This ensures that
   # targets that link against libtriton do not accidentally link in their own

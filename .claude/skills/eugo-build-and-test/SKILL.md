@@ -8,7 +8,7 @@ description: Use when building, installing, or smoke-testing the Eugo triton for
 Drives a local `pip3 install` of the CUDA-only Eugo triton fork via `.eugo/eugo_pip3_install.sh`,
 which sets the environment and forces the CMake-arg matrix so the build is reproducible and the wheel
 matches upstream's layout. Use this after an upstream merge (`eugo-upstream-merge`) as the end-to-end
-check. **The build depends on a prebuilt LLVM toolchain** — if upstream advanced `cmake/llvm-hash.txt`
+check. **The build depends on a prebuilt LLVM toolchain** — if upstream advanced `cmake/llvm-info.json`
 past it, the build is blocked until `eugo-llvm-bump` refreshes the toolchain.
 
 ## Environment
@@ -43,7 +43,8 @@ The script exports `CMAKE_ARGS` (do not hand-edit per-run; change the script if 
 -DTRITON_BUILD_WITH_CCACHE=OFF
 -DLLVM_SYSPATH="$EUGO_LLVM_PATH"    -DTRITON_CACHE_PATH="$triton_cache_path"
 -DCUPTI_INCLUDE_DIR=...             -DCUPTI_LIB_DIR=...
--DROCTRACER_INCLUDE_DIR=/tmp        # harmless dummy — proton AMD path is disabled anyway
+# (the old -DROCTRACER_INCLUDE_DIR=/tmp dummy was dropped post-merge: proton's ROCM FATAL_ERROR is
+#  now commented out, so no AMD include dir is required — see third_party/proton/CMakeLists.txt)
 -DJSON_INCLUDE_DIR="$JSON_INCLUDE_DIR"
 ```
 
@@ -52,7 +53,7 @@ Why each matters is in `.eugo/upstream_sync_plan.md` §2.5 (apps/test gating) an
 ## Build
 
 ```bash
-# Prereqs: a CUDA install and a prebuilt LLVM toolchain at the required cmake/llvm-hash.txt commit.
+# Prereqs: a CUDA install and a prebuilt LLVM toolchain at the required cmake/llvm-info.json commit.
 export EUGO_CUDA_PATH=/usr/local/cuda
 export EUGO_LLVM_PATH=/opt/llvm_toolchain
 bash .eugo/eugo_pip3_install.sh
@@ -89,7 +90,7 @@ copies FileCheck, both needed by lit). Don't commit any of these as the default.
 | Signature | Fix |
 |---|---|
 | `ERROR: LLVM path not found` / build can't find MLIR/LLVM | `EUGO_LLVM_PATH` unset or wrong. Point it at the prebuilt toolchain. |
-| Build succeeds against LLVM but symbols/passes mismatch, or upstream needs a newer LLVM | `cmake/llvm-hash.txt` advanced past `/opt/llvm_toolchain`. Rebuild the toolchain — `eugo-llvm-bump`. This is the May-4 checkpoint blocker (`dcac7c6b91`). |
+| Build succeeds against LLVM but symbols/passes mismatch, or upstream needs a newer LLVM | `cmake/llvm-info.json` advanced past `/opt/llvm_toolchain`. Rebuild the toolchain — `eugo-llvm-bump`. This is the May-4 checkpoint blocker (`dcac7c6b91`). |
 | Link error: `undefined reference` / unresolved `MLIR_NVPTXCOMPILER_LIB` | Toolchain's `MLIRTargets.cmake` references an unexported absolute lib. Apply the sed fix from `eugo-llvm-bump` (Plan §3). |
 | `cuda.h not found` / CUPTI headers missing | `EUGO_CUDA_PATH` wrong, or per-arch target dir absent. Verify `$EUGO_CUDA_PATH/targets/<arch>-linux/include` exists. |
 | Version resolves to empty / wrong | `setup.py`'s `TRITON_VERSION = "X.Y.Z"` line changed; the pyproject regex no longer matches. See `eugo-cmake-review` + Plan §2.7. |
@@ -98,7 +99,7 @@ copies FileCheck, both needed by lit). Don't commit any of these as the default.
 
 ## Related
 
-- `eugo-llvm-bump` — refresh the LLVM toolchain when `cmake/llvm-hash.txt` moves (the usual blocker)
+- `eugo-llvm-bump` — refresh the LLVM toolchain when `cmake/llvm-info.json` moves (the usual blocker)
 - `eugo-cmake-review` — verify CMake / build-flag / `@EUGO_CHANGE` discipline before committing
 - `eugo-upstream-merge` — the merge that precedes a post-sync build
 - `.eugo/eugo_pip3_install.sh` — the build script this skill documents

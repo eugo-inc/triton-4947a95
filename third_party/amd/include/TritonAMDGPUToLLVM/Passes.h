@@ -1,4 +1,6 @@
-// @EUGO_CHANGE: @begin - no AMD support
+// @EUGO_CHANGE: @begin - no AMD support (CUDA-only fork). Upstream's current header is kept below
+// commented-out (not deleted) so it's never built and the next upstream edit re-conflicts here.
+// See .eugo/upstream_sync_plan.md §2.3.
 // #ifndef TRITON_THIRD_PARTY_AMD_INCLUDE_TRITONAMDGPUTOLLVM_PASSES_H_
 // #define TRITON_THIRD_PARTY_AMD_INCLUDE_TRITONAMDGPUTOLLVM_PASSES_H_
 // 
@@ -40,11 +42,9 @@
 // createConvertTritonAMDGPUToLLVMPass(StringRef gfxArch, bool ftz);
 // std::unique_ptr<OperationPass<ModuleOp>>
 // createConvertBuiltinFuncToLLVMPass(StringRef gfxArch, bool ftz);
+// 
 // std::unique_ptr<OperationPass<ModuleOp>>
-// createTritonAMDGPUInsertInstructionSchedHintsPass(StringRef variant);
-// std::unique_ptr<OperationPass<ModuleOp>>
-// createTritonAMDGPULowerInstructionSchedHintsPass(StringRef gfxArch,
-//                                                  int32_t numStages);
+// createAllocateAMDGPUSharedMemoryPass(StringRef arch);
 // 
 // #define GEN_PASS_REGISTRATION
 // #include "TritonAMDGPUToLLVM/Passes.h.inc"

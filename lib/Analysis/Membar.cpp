@@ -244,38 +244,53 @@ void MembarAnalysis::insertBarrier(Operation *op, OpBuilder *builder) {
                                  triton::gpu::AddrSpace::Local);
 }
 
+bool containsLocalBarrier(Operation *op) {
+  if (isa<gpu::BarrierOp>(op))
+    return true;
+  if (isa<ttng::ClusterBarrierOp>(op))
+    return true;
+  if (isa<ttng::ClusterWaitOp>(op))
+    return true;
+  if (isa<triton::gpu::WarpSpecializePartitionsOp>(op))
+    return true;
+  if (isa<ttng::ArriveBarrierOp>(op))
+    return true;
+  if (isa<ttng::BarrierExpectOp>(op))
+    return true;
+  if (isa<ttng::TCGen5CommitOp>(op))
+    return true;
+  if (auto barrier = dyn_cast<triton::gpu::BarrierOp>(op))
+    return barrier.hasLocal();
+  return false;
+}
+
+// Returns true if the same block has a later wait or local barrier before any
+// memory effect or nested control flow.
+static bool hasSyncPointBeforeMemoryEffect(Operation *op) {
+  for (Operation *next = op->getNextNode(); next; next = next->getNextNode()) {
+    if (containsLocalBarrier(next) ||
+        next->hasTrait<mlir::OpTrait::MemWaitOpTrait>())
+      return true;
+
+    if (isa<RegionBranchOpInterface>(next) || !isMemoryEffectFree(next))
+      return false;
+  }
+  return false;
+}
+
 void MembarAnalysis::update(Operation *op, BlockInfo *blockInfo,
                             FuncBlockInfoMapT *funcBlockInfoMap,
                             OpBuilder *builder) {
-  auto containsLocalBarrier = [](Operation *op) {
-    if (isa<gpu::BarrierOp>(op))
-      return true;
-    if (isa<ttng::ClusterBarrierOp>(op))
-      return true;
-    if (isa<ttng::ClusterWaitOp>(op))
-      return true;
-    if (isa<triton::gpu::WarpSpecializePartitionsOp>(op))
-      return true;
-    if (isa<ttng::ArriveBarrierOp>(op))
-      return true;
-    if (isa<ttng::BarrierExpectOp>(op))
-      return true;
-    if (isa<ttng::TCGen5CommitOp>(op))
-      return true;
-    if (auto barrier = dyn_cast<triton::gpu::BarrierOp>(op))
-      return barrier.hasLocal();
-    return false;
-  };
-
   if (containsLocalBarrier(op)) {
     // If the current op is a local barrier, we sync previous reads and writes
     blockInfo->sync();
   }
 
+  // If the current op is an (async) memory wait and there is no later sync
+  // point before memory is accessed, insert a barrier op and sync. This avoids
+  // redundant barriers by deferring the barrier to the later sync point.
   if (op->hasTrait<mlir::OpTrait::MemWaitOpTrait>() &&
-      !containsLocalBarrier(op->getNextNode())) {
-    // If the current op is an async wait and the next op is not a barrier we
-    // insert a barrier op and sync
+      !hasSyncPointBeforeMemoryEffect(op)) {
     builder->setInsertionPointAfter(op);
     insertBarrier(op, builder);
     blockInfo->sync();
@@ -344,7 +359,7 @@ void MembarAnalysis::update(Operation *op, BlockInfo *blockInfo,
     bool hasExplicitSharedDeps = !curBlockInfo.syncReadSlices.empty() ||
                                  !curBlockInfo.syncWriteSlices.empty();
     if (hasExplicitSharedDeps &&
-        !isa<triton::gpu::LocalAtomicScatterAddOp>(op)) {
+        !isa<triton::gpu::LocalAtomicScatterRMWOp>(op)) {
       llvm::report_fatal_error(
           "scratch buffer operations should not have any shared memory "
           "dependencies");

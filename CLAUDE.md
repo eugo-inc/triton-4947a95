@@ -125,15 +125,15 @@ If upstream restructures this block, port the four overrides above into the new 
 ### Step-by-step
 
 ```bash
-# 1. Make sure your local main is clean and up to date with our origin.
-git checkout main
-git pull --ff-only origin main
+# 1. Make sure your local eugo-main (the fork's tracking branch) is clean and up to date with origin.
+git checkout eugo-main
+git pull --ff-only origin eugo-main
 git status   # must be clean — no untracked files, no staged changes
 
 # 2. Fetch the latest from upstream.
 git fetch upstream
 
-# 3. Create a dedicated merge branch off our main.
+# 3. Create a dedicated merge branch off eugo-main.
 #    Convention: <initials>/feat/<MM-DD-YY>-merge-upstream — matches the .claude/skills suite and
 #    actual practice (e.g. bwl1289/feat/05-04-26-merge-upstream, the branch behind PR #1).
 #    UPSTREAM_SHA is still captured for the PR title in step 7.
@@ -159,7 +159,7 @@ Useful while resolving:
 
 ```bash
 # What did we change in this file vs. upstream pre-merge?
-git log --oneline origin/main -- <file>
+git log --oneline origin/eugo-main -- <file>
 
 # Show our @EUGO_CHANGE lines in a conflicted file:
 git grep -n "@EUGO_CHANGE" -- <file>
@@ -201,7 +201,7 @@ Inspect [eugo_wrapper.cmake](eugo_wrapper.cmake) — it survives a merge cleanly
 
 ```bash
 git push -u origin "$(git branch --show-current)"
-gh pr create --base main --title "merge: upstream@${UPSTREAM_SHA}" --body "..."
+gh pr create --base eugo-main --title "merge: upstream@${UPSTREAM_SHA}" --body "..."
 ```
 
 PR description should call out:

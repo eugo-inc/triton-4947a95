@@ -64,7 +64,10 @@ cmake_args=(
   -DTRITON_CACHE_PATH="$triton_cache_path"
   -DCUPTI_INCLUDE_DIR="$cupti_inc"
   -DCUPTI_LIB_DIR="$cupti_lib"
-  -DROCTRACER_INCLUDE_DIR=/tmp
+  # -DROCTRACER_INCLUDE_DIR=/tmp   # dropped after the upstream merge: proton renamed its AMD guard
+  # ROCTRACER_INCLUDE_DIR -> ROCM_INCLUDE_DIR and we now comment out that FATAL_ERROR (proton is
+  # CUDA-only; see third_party/proton/CMakeLists.txt + .eugo/upstream_sync_plan.md §2.4), so no dummy
+  # AMD include dir is required anymore.
   -DJSON_INCLUDE_DIR="${JSON_INCLUDE_DIR:-/usr/include}"
 )
 

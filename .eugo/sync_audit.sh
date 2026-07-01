@@ -144,6 +144,26 @@ check_cuda_only() {
 }
 
 # ----------------------------------------------------------------------------------------------
+# Check 3b: AMD-named SOURCES / dialect subdirs must not be listed uncommented in a compiled CMake
+# source list. check_cuda_only catches AMD *link tokens* + __HIP_PLATFORM_AMD__; this catches the other
+# class — an AMD .cpp actually compiled, or add_subdirectory into an AMD dialect (the HipRuntime.cpp /
+# ProtonAMDGPUToLLVM class of CUDA-only leak). Commented lines start with # and are skipped. Vendored
+# third_party/amd (on-disk-only) + bin are excluded.
+# ----------------------------------------------------------------------------------------------
+check_amd_sources() {
+  hdr "AMD-named sources/subdirs must not be in a compiled CMake list"
+  local hits
+  hits="$(git grep -nE '^[[:space:]]*((GPU/)?(Hip|Hsa|Roctracer|Rocprof)[A-Za-z]*\.(cpp|cc|cu)|add_subdirectory\([^)]*(AMDGPU|ROCDL))' \
+            -- '*CMakeLists.txt' ':(exclude)third_party/amd/*' ':(exclude)bin/*' 2>/dev/null || true)"
+  if [ -n "$hits" ]; then
+    bad "ACTIVE AMD-named source(s)/subdir(s) in a compiled CMake list (comment out + tag @EUGO_CHANGE):"
+    printf '%s\n' "$hits" | sed 's/^/      /'
+  else
+    ok "no active AMD-named sources/subdirs in compiled CMake lists"
+  fi
+}
+
+# ----------------------------------------------------------------------------------------------
 # Check 4: the four non-negotiable build-flag overrides in CMakeLists.txt (see upstream_sync_plan §2.1).
 # ----------------------------------------------------------------------------------------------
 check_build_flags() {
@@ -202,7 +222,9 @@ check_legacy_markers() {
 check_presence() {
   hdr "Required files present"
   local f
-  for f in eugo_wrapper.cmake .eugo/eugo_pip3_install.sh CLAUDE.md cmake/llvm-hash.txt \
+  # NOTE: upstream removed cmake/llvm-hash.txt in the "Track each LLVM build separately" restructure
+  # (replaced by cmake/llvm-info.json + cmake/llvm-build-info.json). See eugo-llvm-bump.
+  for f in eugo_wrapper.cmake .eugo/eugo_pip3_install.sh CLAUDE.md cmake/llvm-info.json \
            .eugo/upstream_sync_plan.md; do
     if [ -e "$f" ]; then ok "$f"; else bad "missing: $f"; fi
   done
@@ -246,6 +268,7 @@ echo "Eugo triton sync audit (read-only) — $REPO_ROOT"
 check_drift
 check_balance
 check_cuda_only
+check_amd_sources
 check_build_flags
 check_legacy_markers
 check_presence

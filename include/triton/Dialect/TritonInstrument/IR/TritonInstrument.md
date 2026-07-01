@@ -17,7 +17,7 @@ implementation:
 ConSan currently supports one public entry point in the module. It uses
 BufferRegion analysis to collect shared-memory buffers, tensor-memory buffers,
 and barrier allocations, then creates auxiliary state in distributed tensors and
-shared-cluster global scratch memory. Most state has a leading CTA dimension so
+shared-cluster global scratch memory. Most scratch state is CTA-qualified so
 cluster and multicast effects can be modeled explicitly.
 
 ## Visibility Model
@@ -57,6 +57,26 @@ counters are involved.
 At a `ttg.warp_specialize`, the pass copies the default thread's read and write
 visibility to the destination partition peer masks so partition-local execution
 starts with the visibility frontier that existed before specialization.
+The generic-to-async proxy frontier is copied separately to the destination
+base-thread rows; it does not use the TMA, Tensor Core, or CLC peer slots.
+
+## CTA Model
+
+The single-CTA case is the degenerate form of the multiCTA model: every
+CTA-qualified axis has one row, so the usual per-buffer and per-barrier rules
+apply unchanged.
+
+For multiCTA kernels, each CTA is modeled as its own set of logical threads.
+Buffer and barrier descriptors stay CTA-agnostic, while shadow state records the
+CTA whose buffer row, barrier row, logical thread, or visibility mask a fact
+belongs to. This keeps the single-CTA visibility rules intact and adds only the
+question of which CTA rows an operation reads, writes, or synchronizes.
+
+A multicast-layout barrier has one live barrier row per multicast group, owned
+by the group's lead CTA. Every CTA in the group may `arrive` or `expect` on that
+row, but only the lead CTA initializes, waits on, and invalidates it. This is
+the same model as several independent logical threads arriving on one barrier
+while only one logical thread waits on it; non-leader barrier rows are not live.
 
 ## Runtime State
 
@@ -69,12 +89,13 @@ At a high level, the pass maintains:
 
 - Buffer and barrier descriptors discovered by BufferRegion analysis.
 - Read and write visibility frontiers for each tracked buffer.
+- Optional generic-to-async proxy-fence frontiers for shared-memory buffers.
 - Barrier lifecycle, waiting, and barrier-to-buffer tracking state.
 - Outstanding commit counters for commit-count-ordered asynchronous flows.
 - Optional alias metadata when tracked buffer regions overlap.
 - A shared-cluster lock that serializes instrumentation updates.
 
-Most runtime state is CTA-indexed so cluster, multicast, and cross-CTA effects
+Most runtime state is CTA-qualified so cluster, multicast, and cross-CTA effects
 can be represented directly. Scratch state is zero-initialized once before the
 instrumented body runs, and the initialization is followed by a CTA or cluster
 barrier before any instrumented operation can use it.
@@ -94,7 +115,8 @@ selected buffer.
 The runtime checks account for aliasing and CTA recipients. A check against one
 buffer is expanded through the alias metadata when BufferRegion analysis found
 overlapping tracked regions, and multi-CTA operations only inspect the CTA rows
-that the operation can affect.
+that the operation can affect. Aliasing remains intra-CTA: overlapping
+descriptors may alias within one CTA row, but not across different CTA rows.
 
 After a barrier-tracked read, ConSan records that the current peer thread mask
 can see that read. After a barrier-tracked write, ConSan records the current
@@ -105,28 +127,86 @@ All normal instrumentation emitted around one IR operation is wrapped in the
 ConSan lock. Barrier waits are split into a locked pre-wait section and a locked
 post-wait section.
 
-## CTA Recipients and Multicast
+## Generic-to-Async Proxy Ordering
 
-Most multi-CTA instrumentation computes a CTA recipient bitset. That bitset is
-converted to a mask over the CTA dimension so only relevant CTA rows are checked
-or updated.
+On NVIDIA targets, some instructions access shared memory through the generic
+proxy and others through an async proxy. ConSan requires every generic-proxy
+access that precedes an async-proxy access to cross
+`ttng.fence_async_shared` before the async access is issued. This rule applies
+to both reads and writes. In particular, ConSan intentionally requires a fence
+for a generic read followed by an async read even though that pair alone is not
+a data hazard. This is the conservative rule exposed at the Gluon level.
 
-The target hooks compute recipients from the operation:
+The proxy state is maintained per buffer, CTA, and base thread. Each frontier
+records which source base threads have made generic accesses visible and which
+of those source accesses have been covered by a proxy fence. A new generic
+access marks its source as seen and invalidates older fence coverage for that
+source and buffer. `ttng.fence_async_shared` covers the generic accesses
+currently visible to the issuing base thread; it does not fence another logical
+thread. A CTA-scoped fence covers current-CTA buffer rows, while a
+cluster-scoped fence covers buffer rows across the cluster.
 
-- Non-multicast operations usually target the current CTA.
-- Multicast TMA loads update all result-recipient CTAs, while barrier arrivals
-  route to the leader barrier CTA.
-- NVIDIA two-CTA Tensor Core operations are predicated to the issuing CTA pair
-  leader.
-- TMA load effects that write one set of CTAs and signal a different leader
-  barrier remember the effect-recipient CTA rows so a later wait can transfer
-  write visibility to both the waiting CTA and the written CTA rows.
-- CLC try-cancel effects use all CTA rows for the barrier and memory effect,
-  with diagonal recipient handling for the written result rows.
+Synchronization transports the packed access-and-fence frontier in the same
+places that ordinary read visibility is transported:
+
+- A frontier-tracked mbarrier arrive copies the issuing base thread's current
+  proxy frontier into the barrier tracking row. The local copy remains live, so
+  an arrive does not make a later async access by the arriving thread legal.
+- A successful mbarrier wait merges the selected barrier row into the waiting
+  base thread's row. A fence before the wait cannot cover accesses learned only
+  by that wait; a fence after the wait can.
+- Barrier invalidation clears the barrier's proxy tracking row.
+- A non-relaxed publishing cluster barrier publishes the proxy frontier across
+  CTA and base-thread rows.
+- Warp specialization copies the parent's proxy frontier into the new
+  partition base-thread rows.
+
+Before an async-proxy shared-memory effect, ConSan checks only the issuing base
+thread's row, restricted to the effect-recipient CTA rows and expanded through
+the shared-memory alias matrix. The access is legal when every visible generic
+source bit has corresponding fence coverage. This current-thread check is what
+allows a producer to fence before publishing through an mbarrier, or a consumer
+to wait and then fence, without treating a fence in an unrelated thread as
+sufficient.
+
+When ConSan initializes an otherwise uninitialized shared allocation with a
+poison pattern, it emits a CTA-scoped async-shared fence after the poison store
+and its CTA barrier. The poison operations are added after ordinary ConSan
+instrumentation, so this fence prevents the sanitizer's own generic stores from
+introducing an unmodeled proxy hazard.
+
+ConSan does not add a symmetric proxy check for async-to-generic accesses.
+PTX completion mechanisms for the modeled async operations provide the
+async-to-generic proxy ordering, and ConSan already requires the corresponding
+explicit completion wait before a later conflicting generic access is legal.
+For example, a TMA-load mbarrier wait or an async commit-count wait transfers
+ordinary visibility to the waiting thread. By contrast, `cp.async` completion
+followed by a TCGen or WGMMA shared-memory access still needs
+`fence_async_shared`: `cp.async` is recorded as a generic-side access for this
+check, and its wait does not clear the generic-to-async proxy frontier.
+
+## CTA Issuers, Effects, and Recipients
+
+Single-CTA operations implicitly use the current CTA for all three roles. In a
+multiCTA kernel those roles can differ:
+
+- The issuer predicate selects which CTA actually executes the instrumented op.
+- The memory-effect CTA bitset selects the buffer rows that the op reads or
+  writes.
+- The barrier-recipient CTA bitset selects the live barrier rows that arrivals,
+  expectations, and completion signals update.
+
+For example, a multicast TMA load is issued by the multicast-group leader,
+writes every result-recipient CTA row, and signals the leader barrier row. A
+two-CTA Tensor Core operation is issued by the even CTA in the pair, but its
+memory effects cover both CTA rows in that pair. CLC try-cancel is issued once
+for the cluster and touches all CTA rows.
 
 ## Barrier Synchronization
 
-ConSan separates barrier tracking from visibility transfer.
+ConSan separates barrier tracking from visibility transfer. Ordinary mbarrier
+operations follow the live-row rule from the CTA model above: all participating
+CTAs address the lead barrier row, and only the lead CTA performs the wait.
 
 For frontier-tracked barriers, an arrive or commit snapshots the current
 thread's visible writes and reads into the barrier's tracking state. A later
@@ -148,11 +228,17 @@ On a barrier wait, ConSan:
 6. Re-acquires the lock after the wait.
 7. Transfers tracked write and read visibility from the barrier to the current
    thread's peer mask for shared memory and tensor memory.
-8. Clears the current base thread's waiting bits.
+8. Transfers the tracked generic-to-async proxy frontier to the current base
+   thread.
+9. Clears the current base thread's waiting bits.
 
 Write transfers also consult the recorded effect-recipient CTA rows, which lets
 TMA-style and CLC cross-CTA writes become visible in the CTA rows reached by the
 memory effect. Read transfers update the current CTA row.
+
+A non-relaxed cluster barrier is different from an mbarrier wait: it publishes
+synchronous work from base threads to all CTA rows directly. This includes both
+ordinary read/write visibility and the generic-access/proxy-fence frontier.
 
 ## Barrier Lifecycle and Deadlock Checks
 
@@ -164,7 +250,7 @@ without invalidation. Arrivals are checked for count underflow and tx-count
 range violations before the shadow barrier state is updated. When both the
 current arrival count and tx-count reach zero, the shadow state flips phase and
 reloads the current count from the initial count. Invalidation clears the
-barrier lifecycle, waiting, and read/write tracking state.
+barrier lifecycle, waiting, read/write tracking, and proxy-fence tracking state.
 
 Deadlock detection records the phase each base thread is waiting on. The check
 aligns those stored phases with each barrier's current phase, filters to active
@@ -193,13 +279,16 @@ same-partition ordering while still checking cross-partition races.
 The common hook implementation covers these TritonGPU operations:
 
 - `ttg.async_copy_global_to_local`: shared-memory write tracked with
-  `AsyncCp` commit counts.
+  `AsyncCp` commit counts and recorded as a generic-side proxy access.
 - `ttg.async_commit_group`: commits staged `AsyncCp` accesses.
 - `ttg.async_wait`: clears `AsyncCp` entries beyond the pending-count threshold
   and transfers write visibility.
 - `ttg.local_load`: barrier-tracked shared-memory read.
 - `ttg.local_store`: barrier-tracked shared-memory write.
 - `ttg.local_alloc` with a source: barrier-tracked shared-memory write.
+
+All three ordinary shared-memory effects above are generic-proxy accesses for
+the proxy-ordering model.
 
 NVIDIA hooks additionally cover:
 
@@ -209,16 +298,22 @@ NVIDIA hooks additionally cover:
   arrive path for multicast barriers.
 - `ttng.arrive_barrier`.
 - TMA loads as barrier-tracked writes with tx-count decrement and precise
-  effect-write tracking.
+  effect-write tracking. Their shared-memory destinations are async-proxy
+  effects.
 - TMA stores as `TmaStore` commit-count reads, with `ttng.tma_store_wait`
-  transferring read visibility.
+  transferring read visibility. Their shared-memory sources are async-proxy
+  effects.
 - TMEM load, store, alloc-with-source, and copy operations.
 - TCGen5 MMA, scaled MMA, commit, and TMEM copy operations as Tensor Core peer
-  thread effects.
+  thread effects. Shared A/B/scale operands and the shared source of TMEM copy
+  are async-proxy effects.
 - CLC try-cancel as a CLC peer-thread write with EffectWrites barrier tracking,
-  and CLC load-result as a barrier-tracked read.
-- Async WGMMA operands in shared memory as `Wgmma` commit-count reads, with
-  `ttng.warp_group_dot_wait` transferring read visibility.
+  and CLC load-result as a barrier-tracked read. The try-cancel result write is
+  an async-proxy effect.
+- WGMMA operands in shared memory as async-proxy effects. Async WGMMA also uses
+  `Wgmma` commit-count reads, with `ttng.warp_group_dot_wait` transferring read
+  visibility.
+- `ttng.async_shared_store` as a generic-side shared-memory access.
 
 AMD hooks additionally cover:
 

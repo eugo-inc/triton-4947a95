@@ -1,9 +1,9 @@
 ---
 name: eugo-upstream-merge
-description: Use when merging upstream triton-lang/triton:main into the Eugo fork (eugo-inc/triton-4947a95, branch main) - the periodic CUDA-only catch-up sync. Covers the dated merge branch, merge-not-rebase, ownership-driven conflict resolution, the CUDA-only invariant gate, and the post-merge audit. The deep per-file @EUGO_CHANGE catalog lives in .eugo/upstream_sync_plan.md; the conflict taxonomy + per-file resolution table live in the companion skill eugo-upstream-merge-reference. Activates on "merge upstream", "upstream sync", "catch up to triton main", "resolve EUGO_CHANGE conflicts", "sync triton fork", "post-merge audit".
+description: Use when merging upstream triton-lang/triton:main into the Eugo fork (eugo-inc/triton-4947a95, tracking branch eugo-main) - the periodic CUDA-only catch-up sync. Covers the dated merge branch, merge-not-rebase, ownership-driven conflict resolution, the CUDA-only invariant gate, and the post-merge audit. The deep per-file @EUGO_CHANGE catalog lives in .eugo/upstream_sync_plan.md; the conflict taxonomy + per-file resolution table live in the companion skill eugo-upstream-merge-reference. Activates on "merge upstream", "upstream sync", "catch up to triton main", "resolve EUGO_CHANGE conflicts", "sync triton fork", "post-merge audit".
 ---
 
-# Upstream merge (triton-lang/triton:main -> eugo-inc/triton-4947a95 main)
+# Upstream merge (triton-lang/triton:main -> eugo-inc/triton-4947a95 eugo-main)
 
 This is a **CUDA-only** fork: AMD/ROCm/HIP is stripped out and must stay out. Every merge resolves a
 predictable mix of real Eugo edits (`@EUGO_CHANGE`) and structural churn upstream did to files we
@@ -16,7 +16,7 @@ taxonomy and per-file resolution table.
 
 1. **Read first:** `.eugo/upstream_sync_plan.md` §1 (strategy) and §2 (per-file catalog). Do NOT skip
    §2 — it encodes the per-file resolution rules this skill only summarizes.
-2. **Clean base:** `git checkout main && git pull --ff-only origin main && git status` (must be clean).
+2. **Clean base:** `git checkout eugo-main && git pull --ff-only origin eugo-main && git status` (must be clean). `eugo-main` is the fork's long-lived tracking branch (upstream is `triton-lang/triton:main`).
 3. **Fetch + branch** (§1.1, §1.3):
    ```bash
    git fetch upstream
@@ -27,7 +27,7 @@ taxonomy and per-file resolution table.
 4. **Check the LLVM delta BEFORE you commit to the merge** — triton and LLVM are ABI-locked in
    lockstep, so this gates whether the merge is even buildable:
    ```bash
-   git diff HEAD upstream/main -- cmake/llvm-hash.txt
+   git diff HEAD upstream/main -- cmake/llvm-info.json cmake/llvm-build-info.json
    ```
    If it moved, protomolecule's LLVM toolchain must be rebuilt at the new hash (and the LLVM you can
    build is the ceiling on how new a triton you can take). Decide the LLVM rebuild here, up front —
@@ -88,7 +88,7 @@ git grep -n '<<<<<<<\|=======\|>>>>>>>' | head
 ```
 
 Then run `eugo-build-and-test` — a clean `pip3 install` via `.eugo/eugo_pip3_install.sh` is the
-end-to-end check. **Expect the build to be blocked on LLVM** if upstream advanced `cmake/llvm-hash.txt`
+end-to-end check. **Expect the build to be blocked on LLVM** if upstream advanced `cmake/llvm-info.json`
 past the prebuilt `/opt/llvm_toolchain` (this is what stalled the May-4 merge at commit `dcac7c6b91`,
 "cant test without updated llvm but ready"). Route that through `eugo-llvm-bump`.
 
@@ -96,7 +96,7 @@ past the prebuilt `/opt/llvm_toolchain` (this is what stalled the May-4 merge at
 
 ```bash
 git push -u origin "<branch>"
-gh pr create --base main --title "merge: upstream@${UPSTREAM_SHA}" --body "..."
+gh pr create --base eugo-main --title "merge: upstream@${UPSTREAM_SHA}" --body "..."
 ```
 PR body should list: the upstream SHA range (`git log --oneline <old-base>..upstream/main`
 summarized), any `@EUGO_CHANGE` markers added/removed/relocated, and any CUDA-only near-misses.
@@ -110,7 +110,7 @@ summarized), any `@EUGO_CHANGE` markers added/removed/relocated, and any CUDA-on
 | `sync_audit.sh`: "ACTIVE AMD token" | A merge re-introduced an AMD/ROCm/HIP construct on a live line. Comment it out + tag `@EUGO_CHANGE - no AMD support` (see `.eugo/upstream_sync_plan.md` §2.2-2.4). |
 | `sync_audit.sh`: "@begin=N @end=M (unbalanced)" | A conflict resolution deleted one side of a block marker. Re-anchor both around the divergence. |
 | Build fails: version won't resolve | Upstream changed `setup.py`'s `TRITON_VERSION = "..."` line; the pyproject regex no longer matches. See `eugo-cmake-review` / `.eugo/upstream_sync_plan.md` §2.7. |
-| Build blocked: LLVM too old | Upstream bumped `cmake/llvm-hash.txt`. Rebuild the toolchain — `eugo-llvm-bump`. |
+| Build blocked: LLVM too old | Upstream bumped `cmake/llvm-info.json`. Rebuild the toolchain — `eugo-llvm-bump`. |
 | Tempted to `git rebase` to "clean up" | Stop. The merge commit is load-bearing (§1.2). |
 
 ## Related
@@ -119,5 +119,5 @@ summarized), any `@EUGO_CHANGE` markers added/removed/relocated, and any CUDA-on
 - `eugo-upstream-merge-reference` — conflict taxonomy + per-file resolution table (cites the plan)
 - `eugo-cmake-review` — pre-commit CMake / `@EUGO_CHANGE` / build-flag audit after the merge
 - `eugo-build-and-test` — the post-merge build + smoke-test gate
-- `eugo-llvm-bump` — when the merge bumps `cmake/llvm-hash.txt` and the build needs a newer LLVM
+- `eugo-llvm-bump` — when the merge bumps `cmake/llvm-info.json` and the build needs a newer LLVM
 - `CLAUDE.md` — the always-loaded `@EUGO_CHANGE` convention + build-flag policy
