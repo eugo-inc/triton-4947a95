@@ -58,6 +58,44 @@ and the two versions move in **lockstep**, never independently:
   gates the whole sync — it decides whether the merge is even buildable — so it is a front-of-merge
   decision, not a post-merge afterthought.
 
+## How absolute is this? (why "try the existing LLVM first" is right)
+
+The scary "links then crashes at runtime" (silent ABI mismatch) failure above is really a
+**prebuilt-binary mismatch** risk — building triton against LLVM-A's *headers* but linking LLVM-B's
+*binaries*. Protomolecule builds LLVM **and** triton **from source at the same commit**, so there is no
+binary mismatch: the only failure mode is **loud compile errors** if triton uses an MLIR/LLVM API that
+changed between the LLVM you built and the one triton pins. And triton pins an exact commit because
+that's what it *tests* — nearby commits usually build fine. So a **small** gap (a few days / a few
+hundred llvm commits) is often buildable, and a failed compile names the exact APIs. **Try the existing
+toolchain before rebuilding (Step 0).** Rebuild only if the gap is large or the try fails with more than
+a few small API breaks.
+
+## Step 0 — try the existing toolchain FIRST (before rebuilding)
+
+Before committing to an LLVM rebuild, just try to compile the merge against whatever `/opt/llvm_toolchain`
+already is. **Runs in the protomolecule Linux + CUDA build env** (not on a dev mac — no CUDA/toolchain there):
+
+```bash
+# 1. See the gap you're betting on (small = good odds; from-source fails loudly, not silently):
+jq -r '.llvm_hash' cmake/llvm-info.json                                                    # what triton pins
+jq -r '.version.commit' protomolecule/dependencies/native/llvm_toolchain/meta.json         # what's built
+# Compare the two commits' distance/dates (e.g. llvm/llvm-project GitHub "compare" view).
+
+# 2. Just build — NO llvm rebuild, against the existing toolchain:
+export EUGO_LLVM_PATH=/opt/llvm_toolchain
+export EUGO_CUDA_PATH=/usr/local/cuda
+bash .eugo/eugo_pip3_install.sh 2>&1 | tee /tmp/triton_try_build.log
+```
+
+Outcomes:
+- **Compiles + links** → done. The wheel is internally consistent with the built LLVM (no binary
+  mismatch), so it runs. You skipped the rebuild entirely.
+- **A few compile errors** (`no member named X`, moved/renamed MLIR symbols) → the gap crossed a small
+  API change. Either patch the handful of call sites (`@EUGO_CHANGE`) or bump to triton's pinned commit
+  (steps 1-4), whichever is cleaner.
+- **Many errors / hard link failure on an LLVM lib** → the gap is too big; rebuild LLVM at triton's
+  pinned `cmake/llvm-info.json` commit (steps 1-4).
+
 ## 1. Detect the mismatch
 ```bash
 # What triton requires now (in this fork, after the merge) — the vanilla from-source commit:

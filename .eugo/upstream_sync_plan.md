@@ -278,7 +278,11 @@ the `EXCLUDE_RE` filter in `sync_audit.sh`) because they can't drift against ups
   protomolecule's LLVM at the new hash (before/with the merge), AND — conversely — the LLVM you can
   build is the **ceiling** on how new a triton you can take. **Diff the LLVM manifests FIRST on
   every merge** (`git diff HEAD upstream/main -- cmake/llvm-info.json cmake/llvm-build-info.json`): the
-  LLVM delta gates whether the whole sync is buildable. Owned by `eugo-llvm-bump`.
+  LLVM delta gates whether the whole sync is buildable. **But don't reflexively rebuild:** for a
+  *from-source* build (protomolecule builds LLVM + triton together) the "silent ABI crash" risk is really
+  a *prebuilt-binary* mismatch concern — from-source fails **loudly** at compile time, so a **small** gap
+  (a few days / few-hundred llvm commits) is often buildable. **Try the existing toolchain first** before
+  rebuilding (`eugo-llvm-bump` Step 0). Owned by `eugo-llvm-bump`.
 - **Marker normalization.** Normalize any legacy `# === @begin: … @EUGO_CHANGE ===` form to the
   canonical `# @EUGO_CHANGE: @begin <reason>` … `# @EUGO_CHANGE: @end` whenever you touch it.
   `sync_audit.sh` warns on legacy forms.
